@@ -2,6 +2,7 @@
 #include "configuration.h"
 #include "graphics/Screen.h"
 #include "main.h"
+#include "mesh/SecurityUtils.h"
 #include "power.h"
 #include "sleep.h"
 #if defined(ARCH_PORTDUINO)
@@ -14,6 +15,8 @@ void powerCommandsCheck()
 {
     if (rebootAtMsec && millis() > rebootAtMsec) {
         LOG_INFO("Rebooting");
+        // Save Secure Channel frame counters before reboot
+        frameCounterMgr.saveToNVS();
         notifyReboot.notifyObservers(NULL);
 #if defined(ARCH_ESP32)
         ESP.restart();

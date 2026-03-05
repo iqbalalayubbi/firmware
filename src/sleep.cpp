@@ -10,6 +10,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PowerMon.h"
+#include "SecurityUtils.h"
 #include "detect/LoRaRadioType.h"
 #include "error.h"
 #include "main.h"
@@ -227,6 +228,9 @@ void doDeepSleep(uint32_t msecToWake, bool skipPreflight = false, bool skipSaveN
     if (!skipSaveNodeDb) {
         nodeDB->saveToDisk();
     }
+
+    // Save Secure Channel frame counters before deep sleep
+    frameCounterMgr.saveToNVS();
 
 #ifdef PIN_POWER_EN
     digitalWrite(PIN_POWER_EN, LOW);

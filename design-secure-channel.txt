@@ -1,0 +1,1123 @@
+================================================================================
+RANCANGAN IMPLEMENTASI SECURE CHANNEL (PENDEKATAN B)
+Frame Counter + HMAC-SHA256 dengan Kunci HMAC Terpisah (Write-Only)
+Firmware Meshtastic v2.6.11 — Target: ESP32 (LILYGO TTGO LoRa)
+================================================================================
+
+DAFTAR ISI:
+  1. Ringkasan Sistem
+  2. Arsitektur & Pendekatan
+  3. Wire Format
+  4. Daftar File yang Dimodifikasi
+  5. TAHAP 1: Modifikasi Protobuf — Tambah Field hmac_key
+  6. TAHAP 2: Modifikasi AdminModule — Write-Only HMAC Key
+  7. TAHAP 3: Modifikasi SecurityUtils.h — Header
+  8. TAHAP 4: Modifikasi SecurityUtils.cpp — Implementasi
+  9. TAHAP 5: Modifikasi Router.cpp — Integrasi Encode/Decode
+  10. TAHAP 6: Penyimpanan Persisten Frame Counter (NVS)
+  11. TAHAP 7: Integrasi Lifecycle ESP32
+  12. TAHAP 8: Custom Log Macro (SC_LOG)
+  13. Alur Pengiriman (Transmit Path)
+  14. Alur Penerimaan (Receive Path)
+  15. Konfigurasi HMAC Key via CLI
+  16. Skenario Pengujian
+  17. Catatan Penting & Batasan
+
+================================================================================
+1. RINGKASAN SISTEM
+================================================================================
+
+Sistem Secure Channel menambahkan dua mekanisme keamanan di atas enkripsi
+AES-CTR yang sudah ada pada firmware Meshtastic:
+
+  (a) Frame Counter (FC) — pencegahan replay attack
+  (b) HMAC-SHA256 — jaminan integritas dan autentikasi pesan
+
+Pendekatan B: Enkripsi seluruh serialized Data struct terlebih dahulu (sama
+seperti Meshtastic asli), kemudian bungkus ciphertext dengan FC dan HMAC tag
+di dalam p->encrypted.bytes. Konstruksi ini disebut Encrypt-then-MAC.
+
+Kunci HMAC TERPISAH dari PSK. Kunci HMAC diatur secara mandiri oleh pengguna
+melalui CLI, tersimpan di config.security.hmac_key pada flash (LittleFS),
+dan bersifat write-only (tidak bisa dibaca kembali melalui API).
+
+================================================================================
+2. ARSITEKTUR & PENDEKATAN
+================================================================================
+
+Pendekatan B — Encrypt-then-MAC:
+
+  Pengirim:
+    plaintext = pb_encode(Data struct)
+    ciphertext = AES-CTR-Encrypt(PSK, from, id, plaintext)
+    fc = getAndIncrementTx(channel)
+    hmac_input = [id:4][from:4][to:4][ciphertext:N][fc:4]
+    tag = truncate(HMAC-SHA256(hmac_key, hmac_input), 8 bytes)
+    wire = [fc:4][ciphertext:N][tag:8]
+
+  Penerima:
+    Parse wire → fc, ciphertext, tag
+    Recompute HMAC → constant-time compare → GAGAL? tolak
+    Validasi FC (> last AND <= last + 16384) → REPLAY? tolak
+    plaintext = AES-CTR-Decrypt(PSK, from, id, ciphertext)
+    Data struct = pb_decode(plaintext)
+
+Keuntungan Encrypt-then-MAC:
+  - Verifikasi integritas SEBELUM dekripsi (hemat komputasi jika HMAC gagal)
+  - Ciphertext tidak dimodifikasi saat verifikasi
+  - Konstruksi yang direkomendasikan dalam kriptografi modern (Bellare & Namprempre, 2000)
+
+================================================================================
+3. WIRE FORMAT
+================================================================================
+
+Format p->encrypted.bytes setelah Secure Channel:
+
+  Offset  | Ukuran  | Isi
+  --------|---------|------------------------------------------
+  0       | 4 byte  | Frame Counter (uint32_t, little-endian)
+  4       | N byte  | Ciphertext (AES-CTR encrypted serialized Data)
+  4+N     | 8 byte  | HMAC Tag (truncated HMAC-SHA256, 8 byte pertama)
+  --------|---------|------------------------------------------
+  Total   | N+12    | Secure Channel Payload
+
+Overhead: 12 byte (4 FC + 8 HMAC)
+Max ciphertext: 255 - 16 (header) - 12 (overhead) = 227 byte
+Constant: SECURE_FC_SIZE=4, SECURE_HMAC_TAG_SIZE=8, SECURE_OVERHEAD=12
+
+HMAC Input Layout:
+  [packet_id:4 LE][from:4 LE][to:4 LE][ciphertext:N][frame_counter:4 LE]
+  Total: 16 + N byte
+
+================================================================================
+4. DAFTAR FILE YANG DIMODIFIKASI
+================================================================================
+
+FILE YANG HARUS DIUBAH:
+  1. protobufs/meshtastic/config.proto  — tambah field hmac_key
+  2. src/mesh/generated/meshtastic/config.pb.h  — regenerate dari .proto
+  3. src/mesh/generated/meshtastic/config.pb.cpp — regenerate dari .proto
+  4. src/mesh/SecurityUtils.h  — header class & function declarations
+  5. src/mesh/SecurityUtils.cpp — implementasi HMAC, FC, NVS persistence
+  6. src/mesh/Router.cpp — integrasi SC di perhapsEncode() & perhapsDecode()
+  7. src/modules/AdminModule.cpp — write-only handling untuk hmac_key
+  8. src/platform/esp32/main-esp32.cpp — load FC dari NVS di startup
+  9. src/sleep.cpp — save FC ke NVS sebelum deep sleep
+
+FILE YANG TIDAK DIUBAH:
+  - src/mesh/CryptoEngine.h/cpp — enkripsi AES-CTR tetap sama
+  - src/mesh/Channels.h/cpp — PSK management tetap sama
+  - src/mesh/NodeDB.h/cpp — hanya perlu hook untuk channel config change
+  - arch/esp32/esp32.ini — tidak perlu library tambahan
+
+================================================================================
+5. TAHAP 1: MODIFIKASI PROTOBUF — TAMBAH FIELD hmac_key
+================================================================================
+
+PRASYARAT: Inisialisasi submodule protobufs
+  cd /home/iqbalalayyubi/firmware
+  git submodule update --init protobufs
+
+FILE: protobufs/meshtastic/config.proto
+LOKASI: Di dalam message Config.SecurityConfig, setelah field terakhir
+
+PERUBAHAN: Tambahkan field baru:
+  bytes hmac_key = 9 [(nanopb).max_size = 32];
+
+Penjelasan:
+  - Field number 9 (setelah admin_channel_enabled yang di field 8)
+  - Tipe bytes dengan max 32 byte (256-bit key)
+  - nanopb annotation max_size=32 untuk generate fixed-size array
+
+REGENERASI C BINDINGS:
+  cd /home/iqbalalayyubi/firmware
+  ./bin/regen-protos.sh
+
+Ini akan menghasilkan perubahan otomatis di:
+  - src/mesh/generated/meshtastic/config.pb.h
+  - src/mesh/generated/meshtastic/config.pb.cpp
+
+Hasil yang diharapkan di config.pb.h:
+  typedef PB_BYTES_ARRAY_T(32) meshtastic_Config_SecurityConfig_hmac_key_t;
+  
+  Di dalam struct _meshtastic_Config_SecurityConfig:
+    meshtastic_Config_SecurityConfig_hmac_key_t hmac_key;
+
+CATATAN: Jika submodule protobuf tidak bisa diinisialisasi atau regen-protos.sh
+gagal, alternatifnya adalah modifikasi MANUAL pada file config.pb.h dan
+config.pb.cpp. Lihat format field yang sudah ada (public_key, private_key)
+sebagai template. Field yang perlu ditambahkan:
+
+  Di config.pb.h — dalam struct _meshtastic_Config_SecurityConfig:
+    meshtastic_Config_SecurityConfig_hmac_key_t hmac_key;
+
+  Di config.pb.h — typedef:
+    typedef PB_BYTES_ARRAY_T(32) meshtastic_Config_SecurityConfig_hmac_key_t;
+
+  Di config.pb.h — init default macro:
+    Tambahkan {0, {0}} untuk hmac_key di akhir SecurityConfig_init_default
+
+  Di config.pb.h — size macro:
+    Update meshtastic_Config_SecurityConfig_size (tambah +34 untuk bytes field)
+
+  Di config.pb.cpp — field descriptor array:
+    Tambahkan entry PB_FIELD untuk hmac_key dengan tag=9, type=PB_HTYPE_BYTES
+
+================================================================================
+6. TAHAP 2: MODIFIKASI AdminModule — WRITE-ONLY HMAC KEY
+================================================================================
+
+FILE: src/modules/AdminModule.cpp
+
+--- PERUBAHAN A: handleSetConfig() — security_tag case ---
+
+LOKASI: Sekitar line 700 (case meshtastic_Config_security_tag)
+Setelah baris: config.security = c.payload_variant.security;
+
+TAMBAHKAN LOGIKA: Jika hmac_key yang dikirim dari CLI adalah non-zero,
+simpan ke config. Jika hmac_key kosong (semua nol), pertahankan key lama
+(agar setConfig untuk field lain tidak menimpa hmac_key).
+
+  // Preserve existing hmac_key if incoming is blank (zero-filled)
+  if (c.payload_variant.security.hmac_key.size == 0 ||
+      memfll(c.payload_variant.security.hmac_key.bytes, 0, 32)) {
+      // Restore the existing key (it was overwritten by struct copy above)
+      config.security.hmac_key = savedHmacKey; // save before struct copy
+  }
+
+IMPLEMENTASI DETAIL:
+  Sebelum baris "config.security = c.payload_variant.security;", simpan:
+    auto savedHmacKey = config.security.hmac_key;
+
+  Setelah struct copy, cek dan restore:
+    if (c.payload_variant.security.hmac_key.size == 0) {
+        config.security.hmac_key = savedHmacKey;
+    }
+
+--- PERUBAHAN B: handleGetConfig() — SECURITY_CONFIG case ---
+
+LOKASI: Sekitar line 900 (case meshtastic_AdminMessage_ConfigType_SECURITY_CONFIG)
+Setelah baris:
+  res.get_config_response.payload_variant.security = config.security;
+
+TAMBAHKAN: Zero-kan hmac_key sebelum mengirim response:
+  memset(res.get_config_response.payload_variant.security.hmac_key.bytes, 0, 32);
+  res.get_config_response.payload_variant.security.hmac_key.size = 0;
+
+Ini membuat hmac_key bersifat WRITE-ONLY — bisa ditulis via CLI,
+tapi ketika dibaca kembali selalu mengembalikan 0 (kosong).
+
+================================================================================
+7. TAHAP 3: MODIFIKASI SecurityUtils.h — HEADER
+================================================================================
+
+FILE: src/mesh/SecurityUtils.h
+
+PERUBAHAN LENGKAP — ganti seluruh isi file dengan:
+
+--- AWAL FILE SecurityUtils.h ---
+
+#pragma once
+
+#include <SHA256.h>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+#include "mesh-pb-constants.h"
+
+// ============================================================
+// SecureChannel Constants
+// ============================================================
+#define SECURE_FC_SIZE        4      // Frame counter: 4 bytes (uint32_t LE)
+#define SECURE_HMAC_TAG_SIZE  8      // Truncated HMAC-SHA256: 8 bytes
+#define SECURE_OVERHEAD       (SECURE_FC_SIZE + SECURE_HMAC_TAG_SIZE) // 12 bytes overhead
+#define FRAME_COUNTER_WINDOW  16384  // LoRaWAN standard window size
+#define FC_NVS_GUARD_VALUE    16     // Guard value added when loading from NVS
+#define FC_NVS_SAVE_INTERVAL  8      // Save to NVS every N packets sent
+
+// ============================================================
+// Custom Log Macro — bypasses Meshtastic log level filter
+// Uses ::printf() which writes directly to stdout on Portduino
+// and Serial on ESP32, regardless of LogLevel setting
+// ============================================================
+#ifdef ARCH_PORTDUINO
+  #define SC_LOG(fmt, ...) ::printf("[SC] " fmt "\n", ##__VA_ARGS__)
+#else
+  #define SC_LOG(fmt, ...) LOG_WARN("[SC] " fmt, ##__VA_ARGS__)
+#endif
+
+// ============================================================
+// HMAC-SHA256 Functions (RFC 2104)
+// ============================================================
+
+void computeHmacSha256(const uint8_t *key, size_t keyLen,
+                       const uint8_t *data, size_t dataLen,
+                       uint8_t *output);
+
+bool constantTimeCompare(const uint8_t *a, const uint8_t *b, size_t len);
+
+void buildHmacInput(uint32_t id, uint32_t from, uint32_t to,
+                    const uint8_t *ciphertext, size_t ctLen,
+                    uint32_t frameCounter,
+                    uint8_t *outputBuf, size_t *outputLen);
+
+// ============================================================
+// SecureChannel Payload Encode/Decode
+// ============================================================
+
+void encodeSecurePayload(uint32_t fc, const uint8_t *ciphertext, size_t ctLen,
+                         const uint8_t *hmacTag,
+                         uint8_t *outputBuf, size_t *outputLen);
+
+bool decodeSecurePayload(const uint8_t *inputBuf, size_t inputLen,
+                         uint32_t *fc, const uint8_t **ciphertextPtr, size_t *ctLen,
+                         const uint8_t **hmacTagPtr);
+
+void formatBytesHex(const uint8_t *bytes, size_t numBytes, char *outBuf);
+
+// ============================================================
+// Frame Counter Manager
+// ============================================================
+
+class FrameCounterManager
+{
+  public:
+    FrameCounterManager();
+
+    // --- TX Counter ---
+    uint32_t getAndIncrementTx(uint8_t channelIndex);
+    uint32_t getTxCounter(uint8_t channelIndex) const;
+
+    // --- RX Counter ---
+    bool validateAndUpdateRx(uint32_t nodeId, uint8_t channelIndex, uint32_t fc);
+    int64_t getLastRxCounter(uint32_t nodeId, uint8_t channelIndex) const;
+
+    // --- HMAC Key Management ---
+    // Returns pointer to the 32-byte HMAC key for given channel.
+    // Reads from config.security.hmac_key (set via CLI).
+    // Returns nullptr if hmac_key is not configured (size==0 or all zeros).
+    const uint8_t* getHmacKey() const;
+
+    // Returns true if a valid (non-zero) HMAC key is configured
+    bool isHmacKeyConfigured() const;
+
+    // --- NVS Persistence (ESP32 only) ---
+    void saveToNVS();       // Save all TX counters to NVS flash
+    void loadFromNVS();     // Load TX counters from NVS + add guard value
+    void maybeSaveToNVS(uint8_t channelIndex); // Save if interval reached
+
+    // --- Reset ---
+    void reset();
+
+  private:
+    uint32_t txCounters[MAX_NUM_CHANNELS];
+    uint32_t lastSavedTx[MAX_NUM_CHANNELS]; // Last value saved to NVS
+    std::unordered_map<uint64_t, uint32_t> rxCounters;
+
+    static uint64_t makeRxKey(uint32_t nodeId, uint8_t channelIndex)
+    {
+        return (static_cast<uint64_t>(nodeId) << 8) | channelIndex;
+    }
+};
+
+extern FrameCounterManager frameCounterMgr;
+
+--- AKHIR FILE SecurityUtils.h ---
+
+================================================================================
+8. TAHAP 4: MODIFIKASI SecurityUtils.cpp — IMPLEMENTASI
+================================================================================
+
+FILE: src/mesh/SecurityUtils.cpp
+
+PERUBAHAN LENGKAP — ganti seluruh isi file dengan:
+
+--- AWAL FILE SecurityUtils.cpp ---
+
+#include "SecurityUtils.h"
+#include "DebugConfiguration.h"
+#include "configuration.h"
+#include <cstring>
+
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+#endif
+
+// ============================================================
+// Global instance
+// ============================================================
+FrameCounterManager frameCounterMgr;
+
+// ============================================================
+// HMAC-SHA256 Implementation (RFC 2104)
+// ============================================================
+#define SHA256_BLOCK_SIZE  64
+#define SHA256_DIGEST_SIZE 32
+
+void computeHmacSha256(const uint8_t *key, size_t keyLen,
+                       const uint8_t *data, size_t dataLen,
+                       uint8_t *output)
+{
+    uint8_t keyBlock[SHA256_BLOCK_SIZE];
+    uint8_t iPad[SHA256_BLOCK_SIZE];
+    uint8_t oPad[SHA256_BLOCK_SIZE];
+    uint8_t innerDigest[SHA256_DIGEST_SIZE];
+    SHA256 sha;
+
+    if (keyLen > SHA256_BLOCK_SIZE) {
+        sha.reset();
+        sha.update(key, keyLen);
+        sha.finalize(keyBlock, SHA256_DIGEST_SIZE);
+        memset(keyBlock + SHA256_DIGEST_SIZE, 0, SHA256_BLOCK_SIZE - SHA256_DIGEST_SIZE);
+    } else {
+        memcpy(keyBlock, key, keyLen);
+        memset(keyBlock + keyLen, 0, SHA256_BLOCK_SIZE - keyLen);
+    }
+
+    for (int i = 0; i < SHA256_BLOCK_SIZE; i++) {
+        iPad[i] = keyBlock[i] ^ 0x36;
+        oPad[i] = keyBlock[i] ^ 0x5C;
+    }
+
+    sha.reset();
+    sha.update(iPad, SHA256_BLOCK_SIZE);
+    sha.update(data, dataLen);
+    sha.finalize(innerDigest, SHA256_DIGEST_SIZE);
+
+    sha.reset();
+    sha.update(oPad, SHA256_BLOCK_SIZE);
+    sha.update(innerDigest, SHA256_DIGEST_SIZE);
+    sha.finalize(output, SHA256_DIGEST_SIZE);
+
+    memset(keyBlock, 0, sizeof(keyBlock));
+    memset(iPad, 0, sizeof(iPad));
+    memset(oPad, 0, sizeof(oPad));
+    memset(innerDigest, 0, sizeof(innerDigest));
+}
+
+// ============================================================
+// Constant-time comparison
+// ============================================================
+bool constantTimeCompare(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    uint8_t result = 0;
+    for (size_t i = 0; i < len; i++) {
+        result |= a[i] ^ b[i];
+    }
+    return (result == 0);
+}
+
+// ============================================================
+// Build HMAC input: [id:4][from:4][to:4][ciphertext:N][fc:4]
+// ============================================================
+void buildHmacInput(uint32_t id, uint32_t from, uint32_t to,
+                    const uint8_t *ciphertext, size_t ctLen,
+                    uint32_t frameCounter,
+                    uint8_t *outputBuf, size_t *outputLen)
+{
+    size_t offset = 0;
+    memcpy(outputBuf + offset, &id, sizeof(uint32_t));    offset += 4;
+    memcpy(outputBuf + offset, &from, sizeof(uint32_t));  offset += 4;
+    memcpy(outputBuf + offset, &to, sizeof(uint32_t));    offset += 4;
+    memcpy(outputBuf + offset, ciphertext, ctLen);        offset += ctLen;
+    memcpy(outputBuf + offset, &frameCounter, sizeof(uint32_t)); offset += 4;
+    *outputLen = offset;
+}
+
+// ============================================================
+// Encode: [FC:4][ciphertext:N][HMAC:8]
+// ============================================================
+void encodeSecurePayload(uint32_t fc, const uint8_t *ciphertext, size_t ctLen,
+                         const uint8_t *hmacTag,
+                         uint8_t *outputBuf, size_t *outputLen)
+{
+    size_t offset = 0;
+    memcpy(outputBuf + offset, &fc, sizeof(uint32_t));        offset += 4;
+    memcpy(outputBuf + offset, ciphertext, ctLen);            offset += ctLen;
+    memcpy(outputBuf + offset, hmacTag, SECURE_HMAC_TAG_SIZE); offset += SECURE_HMAC_TAG_SIZE;
+    *outputLen = offset;
+}
+
+// ============================================================
+// Decode: [FC:4][ciphertext:N][HMAC:8]
+// ============================================================
+bool decodeSecurePayload(const uint8_t *inputBuf, size_t inputLen,
+                         uint32_t *fc, const uint8_t **ciphertextPtr, size_t *ctLen,
+                         const uint8_t **hmacTagPtr)
+{
+    if (inputLen < SECURE_OVERHEAD) return false;
+    memcpy(fc, inputBuf, sizeof(uint32_t));
+    *ciphertextPtr = inputBuf + SECURE_FC_SIZE;
+    *ctLen = inputLen - SECURE_OVERHEAD;
+    *hmacTagPtr = inputBuf + inputLen - SECURE_HMAC_TAG_SIZE;
+    return true;
+}
+
+// ============================================================
+// Format bytes as hex string: "a3 7f d2 91"
+// ============================================================
+void formatBytesHex(const uint8_t *bytes, size_t numBytes, char *outBuf)
+{
+    for (size_t i = 0; i < numBytes; i++) {
+        sprintf(outBuf + i * 3, "%02x ", bytes[i]);
+    }
+    if (numBytes > 0) outBuf[numBytes * 3 - 1] = '\0';
+    else outBuf[0] = '\0';
+}
+
+// ============================================================
+// FrameCounterManager
+// ============================================================
+
+FrameCounterManager::FrameCounterManager()
+{
+    reset();
+}
+
+void FrameCounterManager::reset()
+{
+    memset(txCounters, 0, sizeof(txCounters));
+    memset(lastSavedTx, 0, sizeof(lastSavedTx));
+    rxCounters.clear();
+}
+
+uint32_t FrameCounterManager::getAndIncrementTx(uint8_t channelIndex)
+{
+    if (channelIndex >= MAX_NUM_CHANNELS) {
+        LOG_ERROR("Invalid channel index %d", channelIndex);
+        return 0;
+    }
+    return txCounters[channelIndex]++;
+}
+
+uint32_t FrameCounterManager::getTxCounter(uint8_t channelIndex) const
+{
+    if (channelIndex >= MAX_NUM_CHANNELS) return 0;
+    return txCounters[channelIndex];
+}
+
+int64_t FrameCounterManager::getLastRxCounter(uint32_t nodeId, uint8_t channelIndex) const
+{
+    uint64_t key = makeRxKey(nodeId, channelIndex);
+    auto it = rxCounters.find(key);
+    if (it == rxCounters.end()) return -1;
+    return static_cast<int64_t>(it->second);
+}
+
+bool FrameCounterManager::validateAndUpdateRx(uint32_t nodeId, uint8_t channelIndex, uint32_t fc)
+{
+    uint64_t key = makeRxKey(nodeId, channelIndex);
+    auto it = rxCounters.find(key);
+    if (it == rxCounters.end()) {
+        // Bootstrap: first time seeing this node/channel, accept any FC
+        rxCounters[key] = fc;
+        SC_LOG("Bootstrap FC=%u for node 0x%x ch=%d", fc, nodeId, channelIndex);
+        return true;
+    }
+    uint32_t lastFC = it->second;
+    if (fc > lastFC && fc <= lastFC + FRAME_COUNTER_WINDOW) {
+        it->second = fc;
+        return true;
+    }
+    SC_LOG("FC REJECTED: received=%u, last=%u, node=0x%x, ch=%d",
+           fc, lastFC, nodeId, channelIndex);
+    return false;
+}
+
+// ============================================================
+// HMAC Key Access — reads from config.security.hmac_key
+// ============================================================
+
+const uint8_t* FrameCounterManager::getHmacKey() const
+{
+    // config is a global variable (meshtastic_Config) defined in NodeDB
+    // config.security.hmac_key is the protobuf field added in TAHAP 1
+    if (!isHmacKeyConfigured()) return nullptr;
+    return config.security.hmac_key.bytes;
+}
+
+bool FrameCounterManager::isHmacKeyConfigured() const
+{
+    if (config.security.hmac_key.size == 0) return false;
+    // Check if all zeros
+    for (size_t i = 0; i < config.security.hmac_key.size; i++) {
+        if (config.security.hmac_key.bytes[i] != 0) return true;
+    }
+    return false;
+}
+
+// ============================================================
+// NVS Persistence (ESP32 only)
+// ============================================================
+
+#ifdef ARCH_ESP32
+
+void FrameCounterManager::saveToNVS()
+{
+    Preferences preferences;
+    preferences.begin("sc_fc", false); // namespace "sc_fc", read-write
+    for (int i = 0; i < MAX_NUM_CHANNELS; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "tx_ch%d", i);
+        preferences.putUInt(key, txCounters[i]);
+        lastSavedTx[i] = txCounters[i];
+    }
+    preferences.end();
+    SC_LOG("TX counters saved to NVS");
+}
+
+void FrameCounterManager::loadFromNVS()
+{
+    Preferences preferences;
+    preferences.begin("sc_fc", true); // read-only
+    for (int i = 0; i < MAX_NUM_CHANNELS; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "tx_ch%d", i);
+        uint32_t saved = preferences.getUInt(key, 0);
+        // Add guard value to handle crash before last save
+        txCounters[i] = saved + FC_NVS_GUARD_VALUE;
+        lastSavedTx[i] = txCounters[i];
+    }
+    preferences.end();
+    SC_LOG("TX counters loaded from NVS (with guard +%d)", FC_NVS_GUARD_VALUE);
+}
+
+void FrameCounterManager::maybeSaveToNVS(uint8_t channelIndex)
+{
+    if (channelIndex >= MAX_NUM_CHANNELS) return;
+    // Save when counter has advanced FC_NVS_SAVE_INTERVAL since last save
+    if (txCounters[channelIndex] - lastSavedTx[channelIndex] >= FC_NVS_SAVE_INTERVAL) {
+        saveToNVS();
+    }
+}
+
+#else
+// Non-ESP32 platforms: no-op implementations
+void FrameCounterManager::saveToNVS() {}
+void FrameCounterManager::loadFromNVS() {}
+void FrameCounterManager::maybeSaveToNVS(uint8_t) {}
+#endif
+
+--- AKHIR FILE SecurityUtils.cpp ---
+
+CATATAN PENTING untuk SecurityUtils.cpp:
+  - #include "configuration.h" diperlukan untuk akses ke global 'config'
+    yang berisi config.security.hmac_key
+  - getHmacKey() membaca langsung dari config.security.hmac_key.bytes
+    (field protobuf yang ditambahkan di TAHAP 1)
+  - Pada ESP32, NVS namespace "sc_fc" terpisah dari namespace "meshtastic"
+    yang digunakan firmware untuk data lain
+  - Guard value +16: jika perangkat crash antara save interval, counter
+    dimuat dengan nilai lebih tinggi → penerima tetap menerima (FC > last)
+  - MAX_NUM_CHANNELS = 8 (didefinisikan di mesh-pb-constants.h)
+
+================================================================================
+9. TAHAP 5: MODIFIKASI Router.cpp — INTEGRASI ENCODE/DECODE
+================================================================================
+
+FILE: src/mesh/Router.cpp
+
+PERUBAHAN: Ganti semua penggunaan HMAC_SIMULATION_KEY dengan
+frameCounterMgr.getHmacKey(), dan tambahkan pengecekan apakah HMAC key
+sudah dikonfigurasi. Jika belum, BYPASS Secure Channel (kirim tanpa FC/HMAC).
+
+--- PERUBAHAN A: perhapsDecode() — RX PATH ---
+
+LOKASI: Di dalam loop decryptForHash, setelah baris
+  "if (channels.decryptForHash(chIndex, p->channel)) {"
+
+LOGIKA BARU:
+  1. Cek apakah HMAC key terkonfigurasi:
+     const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
+
+  2. Jika hmacKey == nullptr (belum dikonfigurasi):
+     → BYPASS Secure Channel, lakukan dekripsi normal tanpa HMAC/FC
+     → Ini memastikan backward compatibility ketika hmac_key belum diset
+
+  3. Jika hmacKey != nullptr (sudah dikonfigurasi):
+     → Lakukan alur Secure Channel penuh (sama seperti implementasi saat ini)
+     → Ganti HMAC_SIMULATION_KEY dengan hmacKey
+
+KODE PSEUDOCODE perhapsDecode():
+
+  if (channels.decryptForHash(chIndex, p->channel)) {
+      const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
+
+      if (hmacKey == nullptr) {
+          // === NO HMAC KEY: Normal Meshtastic decrypt (bypass SC) ===
+          memcpy(bytes, p->encrypted.bytes, rawSize);
+          crypto->decrypt(p->from, p->id, rawSize, bytes);
+          // pb_decode dan seterusnya (kode Meshtastic asli)
+          ...
+      } else {
+          // === HMAC KEY CONFIGURED: Full Secure Channel ===
+
+          // Validasi ukuran minimum
+          if (rawSize < SECURE_OVERHEAD) { continue; }
+
+          // Step 1: Parse [FC:4][ct:N][HMAC:8]
+          uint32_t fc; const uint8_t *ciphertextPtr; size_t ctLen;
+          const uint8_t *hmacTagPtr;
+          if (!decodeSecurePayload(...)) { continue; }
+
+          // Step 2: Verifikasi HMAC
+          uint8_t hmacInputBuf[16 + MAX_LORA_PAYLOAD_LEN];
+          size_t hmacInputLen;
+          buildHmacInput(p->id, p->from, p->to, ciphertextPtr, ctLen, fc,
+                         hmacInputBuf, &hmacInputLen);
+          uint8_t hmacComputed[32];
+          computeHmacSha256(hmacKey, 32,          // <-- CHANGED from HMAC_SIMULATION_KEY
+                            hmacInputBuf, hmacInputLen, hmacComputed);
+
+          if (!constantTimeCompare(hmacComputed, hmacTagPtr, SECURE_HMAC_TAG_SIZE)) {
+              SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d", p->id, p->from, chIndex);
+              continue;
+          }
+
+          // Step 3: Validasi FC
+          if (!frameCounterMgr.validateAndUpdateRx(p->from, chIndex, fc)) {
+              SC_LOG("REPLAY ATTACK DETECTED FC=%u from=0x%x", fc, p->from);
+              return DecodeState::DECODE_FAILURE;
+          }
+
+          // Step 4: Dekripsi AES-CTR
+          memcpy(bytes, ciphertextPtr, ctLen);
+          crypto->decrypt(p->from, p->id, ctLen, bytes);
+
+          // Step 5: Decode protobuf
+          // (sama seperti implementasi saat ini)
+      }
+  }
+
+--- PERUBAHAN B: perhapsEncode() — TX PATH ---
+
+LOKASI: Di dalam blok PSK encryption (setelah PKI check gagal),
+setelah baris channels.setActiveByIndex(chIndex)
+
+LOGIKA BARU:
+  1. Cek apakah HMAC key terkonfigurasi:
+     const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
+
+  2. Jika hmacKey == nullptr:
+     → Enkripsi normal tanpa SC wrapper (backward compatible)
+
+  3. Jika hmacKey != nullptr:
+     → Size check dengan SECURE_OVERHEAD
+     → Enkripsi AES-CTR
+     → Ambil FC, hitung HMAC, encode secure payload
+     → Panggil frameCounterMgr.maybeSaveToNVS(chIndex) setelah encode
+
+KODE PSEUDOCODE perhapsEncode():
+
+  const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
+
+  if (hmacKey == nullptr) {
+      // === NO HMAC KEY: Normal encrypt (bypass SC) ===
+      // Size check tanpa SECURE_OVERHEAD
+      if (numbytes + MESHTASTIC_HEADER_LENGTH > MAX_LORA_PAYLOAD_LEN)
+          return TOO_LARGE;
+
+      hash = channels.setActiveByIndex(chIndex);
+      p->channel = hash;
+      crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
+      // Langsung ke p->encrypted.bytes tanpa FC/HMAC wrapper
+      memcpy(p->encrypted.bytes, bytes, numbytes);
+
+  } else {
+      // === HMAC KEY CONFIGURED: Full Secure Channel ===
+
+      // Size check DENGAN overhead
+      if (numbytes + MESHTASTIC_HEADER_LENGTH + SECURE_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+          return TOO_LARGE;
+
+      hash = channels.setActiveByIndex(chIndex);
+      p->channel = hash;
+
+      // Step 1: Encrypt
+      crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
+
+      // Step 2: FC
+      uint32_t fc = frameCounterMgr.getAndIncrementTx(chIndex);
+
+      // Step 3: HMAC
+      uint8_t hmacInputBuf[16 + MAX_LORA_PAYLOAD_LEN];
+      size_t hmacInputLen;
+      buildHmacInput(p->id, getFrom(p), p->to, bytes, numbytes, fc,
+                     hmacInputBuf, &hmacInputLen);
+      uint8_t hmacFull[32];
+      computeHmacSha256(hmacKey, 32,              // <-- CHANGED
+                        hmacInputBuf, hmacInputLen, hmacFull);
+
+      // Step 4: Encode [FC][ct][HMAC]
+      size_t secureLen;
+      encodeSecurePayload(fc, bytes, numbytes, hmacFull,
+                          p->encrypted.bytes, &secureLen);
+      numbytes = secureLen;
+
+      // Step 5: Maybe persist FC to NVS
+      frameCounterMgr.maybeSaveToNVS(chIndex);
+
+      SC_LOG("TX: FC=%u, len=%d, ch=%d, to=0x%x", fc, (int)secureLen, chIndex, p->to);
+  }
+
+--- PERUBAHAN C: Kedua blok #if !(MESHTASTIC_EXCLUDE_PKI) dan #else ---
+
+PENTING: Router.cpp memiliki DUA salinan kode enkripsi/dekripsi:
+  - Blok utama: #if !(MESHTASTIC_EXCLUDE_PKI) (AKTIF pada ESP32 & native)
+  - Blok fallback: #else (untuk build tanpa PKI)
+
+Kedua blok HARUS dimodifikasi dengan perubahan yang IDENTIK.
+Pada build ESP32 dan native, blok utama (#if) yang aktif.
+
+================================================================================
+10. TAHAP 6: PENYIMPANAN PERSISTEN FRAME COUNTER (NVS)
+================================================================================
+
+Sudah diimplementasikan di TAHAP 4 (SecurityUtils.cpp) dengan:
+
+  saveToNVS()      — simpan semua TX counter ke NVS namespace "sc_fc"
+  loadFromNVS()    — muat TX counter + guard value
+  maybeSaveToNVS() — simpan jika sudah N paket sejak terakhir simpan
+
+STRATEGI PENYIMPANAN:
+
+  TX Counters (8 channel):
+    - Disimpan ke NVS sebagai uint32_t dengan key "tx_ch0" .. "tx_ch7"
+    - Disimpan setiap FC_NVS_SAVE_INTERVAL=8 paket
+    - Disimpan sebelum deep sleep dan reboot
+    - Saat load, ditambah guard value +16 untuk antisipasi crash
+
+  RX Counters (per node):
+    - TIDAK disimpan ke NVS (terlalu banyak, ratusan node)
+    - Gunakan bootstrap: setelah reboot, terima FC apapun dari node baru
+    - Trade-off: ada window kerentanan replay sesaat setelah reboot
+      (bisa dibahas sebagai limitasi di skripsi)
+
+  NVS Namespace: "sc_fc" (terpisah dari "meshtastic")
+  NVS Keys: "tx_ch0", "tx_ch1", ..., "tx_ch7"
+  NVS Entry count: 8 entries (sangat kecil, NVS punya ~500 entries)
+
+GUARD VALUE EXPLAINED:
+  Skenario: FC tersimpan = 100, counter actual = 107, crash terjadi
+  Tanpa guard: setelah boot, FC = 100 → penerima menolak (sudah lihat FC 107)
+  Dengan guard: setelah boot, FC = 100 + 16 = 116 → penerima menerima (116 > 107)
+  Trade-off: kehilangan ~16 nomor FC per reboot → tidak signifikan dari 4 milyar
+
+================================================================================
+11. TAHAP 7: INTEGRASI LIFECYCLE ESP32
+================================================================================
+
+--- FILE: src/platform/esp32/main-esp32.cpp ---
+
+LOKASI: Fungsi esp32Setup(), setelah blok Preferences (sekitar line 143)
+Setelah baris: LOG_DEBUG("Number of Device Reboots: %d", rebootCounter);
+
+TAMBAHKAN:
+    // Load Secure Channel frame counters from NVS
+    frameCounterMgr.loadFromNVS();
+
+PERLU INCLUDE di atas file:
+    #include "SecurityUtils.h"
+
+--- FILE: src/sleep.cpp ---
+
+LOKASI: Fungsi doDeepSleep(), setelah baris nodeDB->saveToDisk()
+(sekitar line 228)
+
+TAMBAHKAN:
+    // Save Secure Channel frame counters before deep sleep
+    frameCounterMgr.saveToNVS();
+
+PERLU INCLUDE:
+    #include "SecurityUtils.h"
+
+--- FILE: src/main.cpp ---
+
+LOKASI: Sebelum ESP.restart() atau reboot calls
+Cari semua tempat dimana rebootAtMsec diproses dan reboot terjadi
+
+TAMBAHKAN sebelum reboot:
+    frameCounterMgr.saveToNVS();
+
+PERLU INCLUDE:
+    #include "SecurityUtils.h"
+
+--- FILE: src/mesh/NodeDB.cpp (opsional) ---
+
+LOKASI: factoryReset() function (line 436)
+Di baris nvs_flash_erase() (line 461), NVS otomatis terhapus termasuk
+namespace "sc_fc". Tidak perlu perubahan tambahan — factory reset
+menghapus semua counter dan kunci HMAC secara otomatis.
+
+================================================================================
+12. TAHAP 8: CUSTOM LOG MACRO (SC_LOG)
+================================================================================
+
+Sudah didefinisikan di TAHAP 3 (SecurityUtils.h):
+
+  #ifdef ARCH_PORTDUINO
+    #define SC_LOG(fmt, ...) ::printf("[SC] " fmt "\n", ##__VA_ARGS__)
+  #else
+    #define SC_LOG(fmt, ...) LOG_WARN("[SC] " fmt, ##__VA_ARGS__)
+  #endif
+
+Penjelasan:
+  - Pada Portduino (native/simulasi): ::printf() langsung ke stdout,
+    bypass RedirectablePrint, tidak terpengaruh LogLevel setting
+  - Pada ESP32: menggunakan LOG_WARN yang tampil kecuali LogLevel=error
+  - Prefix "[SC]" untuk identifikasi mudah di output terminal
+
+Penggunaan di seluruh kode:
+  SC_LOG("TX: FC=%u, len=%d", fc, len);
+  SC_LOG("HMAC FAILED pkt=0x%08x", p->id);
+  SC_LOG("REPLAY ATTACK DETECTED FC=%u", fc);
+  SC_LOG("RX: FC=%u, HMAC OK, from=0x%x", fc, p->from);
+
+================================================================================
+13. ALUR PENGIRIMAN (TRANSMIT PATH) — LENGKAP
+================================================================================
+
+  ┌─────────────────────────────────────────────────┐
+  │ User mengirim pesan via aplikasi (BLE/WiFi/CLI) │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ Router::sendLocal()                             │
+  │  → jika broadcast: handleReceived() lokal dulu  │
+  │  → Router::send()                               │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ perhapsEncode()                                 │
+  │                                                 │
+  │ 1. pb_encode_to_bytes(Data) → serialized bytes  │
+  │    (portnum, payload, bitfield, etc.)            │
+  │                                                 │
+  │ 2. Cek hmacKey = frameCounterMgr.getHmacKey()   │
+  │    → jika nullptr: encrypt normal, tanpa SC     │
+  │    → jika valid: lanjut ke step 3               │
+  │                                                 │
+  │ 3. Size check: numbytes + 16 + 12 <= 255       │
+  │                                                 │
+  │ 4. crypto->encryptPacket(from, id, N, bytes)    │
+  │    → AES-CTR, nonce dari from+id                │
+  │    → ciphertext (N bytes, same length)          │
+  │                                                 │
+  │ 5. fc = frameCounterMgr.getAndIncrementTx(ch)   │
+  │                                                 │
+  │ 6. buildHmacInput:                              │
+  │    [id:4][from:4][to:4][ciphertext:N][fc:4]     │
+  │    computeHmacSha256(hmacKey, 32, input, ...)   │
+  │    tag = hmacFull[0..7] (truncate to 8 bytes)   │
+  │                                                 │
+  │ 7. encodeSecurePayload:                         │
+  │    p->encrypted.bytes = [FC:4][ct:N][HMAC:8]    │
+  │    p->encrypted.size = N + 12                   │
+  │                                                 │
+  │ 8. maybeSaveToNVS(ch) — simpan FC jika interval │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ iface->send(p) → Radio transmit via LoRa       │
+  └─────────────────────────────────────────────────┘
+
+================================================================================
+14. ALUR PENERIMAAN (RECEIVE PATH) — LENGKAP
+================================================================================
+
+  ┌─────────────────────────────────────────────────┐
+  │ Radio menerima paket via LoRa interrupt         │
+  │ → RadioInterface → enqueueReceivedMessage()     │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ Router::runOnce()                               │
+  │  → perhapsHandleReceived()                      │
+  │  → shouldFilterReceived() [cek duplikat]        │
+  │  → handleReceived()                             │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ perhapsDecode()                                 │
+  │                                                 │
+  │ 1. Cek hmacKey = frameCounterMgr.getHmacKey()   │
+  │    → jika nullptr: decrypt normal, tanpa SC     │
+  │    → jika valid: lanjut ke step 2               │
+  │                                                 │
+  │ 2. Validasi ukuran: rawSize >= 12 (OVERHEAD)    │
+  │                                                 │
+  │ 3. decodeSecurePayload:                         │
+  │    Parse [FC:4][ct:N][HMAC:8] dari encrypted    │
+  │    → fc, ciphertextPtr, ctLen, hmacTagPtr       │
+  │                                                 │
+  │ 4. VERIFIKASI HMAC (Encrypt-then-MAC):          │
+  │    buildHmacInput(id, from, to, ct, ctLen, fc)  │
+  │    computeHmacSha256(hmacKey, 32, input, ...)   │
+  │    constantTimeCompare(computed, received, 8)   │
+  │    → GAGAL? log + continue (coba channel lain)  │
+  │                                                 │
+  │ 5. VALIDASI FRAME COUNTER:                      │
+  │    validateAndUpdateRx(from, ch, fc)            │
+  │    → fc > lastFC AND fc <= lastFC + 16384       │
+  │    → Bootstrap: accept any FC for new node      │
+  │    → REPLAY? return DECODE_FAILURE              │
+  │                                                 │
+  │ 6. DEKRIPSI AES-CTR:                            │
+  │    memcpy(bytes, ciphertextPtr, ctLen)           │
+  │    crypto->decrypt(from, id, ctLen, bytes)      │
+  │    → plaintext = serialized Data                │
+  │                                                 │
+  │ 7. DECODE PROTOBUF:                             │
+  │    pb_decode_from_bytes(bytes, ctLen, Data)      │
+  │    → portnum, payload, bitfield, etc.           │
+  │    → p->decoded = decodedtmp                    │
+  └────────────────────┬────────────────────────────┘
+                       ▼
+  ┌─────────────────────────────────────────────────┐
+  │ MeshModule::callModules() → proses pesan        │
+  │ sniffReceived() → perhapsRebroadcast()          │
+  │ (jika perlu rebroadcast: re-encode dengan       │
+  │  FC baru dan HMAC baru → hop-by-hop security)   │
+  └─────────────────────────────────────────────────┘
+
+================================================================================
+15. KONFIGURASI HMAC KEY VIA CLI
+================================================================================
+
+INSTALASI PYTHON CLI:
+  pip install meshtastic
+
+GENERATE RANDOM 32-BYTE KEY:
+  python3 -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
+  # Contoh output: "dGhpc0lzQVRlc3RLZXlGb3JITUFDMjU2U2VjdXJl"
+
+SET HMAC KEY PADA PERANGKAT:
+  meshtastic --port /dev/ttyUSB0 --set security.hmac_key base64:dGhpc0lzQVRlc3RLZXlGb3JITUFDMjU2U2VjdXJl
+
+VERIFIKASI (akan mengembalikan kosong karena write-only):
+  meshtastic --port /dev/ttyUSB0 --get security.hmac_key
+  # Output: hmac_key: (empty) ← ini NORMAL, key tersimpan tapi tidak ditampilkan
+
+PENTING: SEMUA node dalam jaringan mesh HARUS diset hmac_key yang SAMA.
+Jika ada node dengan key berbeda, paket dari node tersebut akan ditolak
+(HMAC verification failed).
+
+RESET HMAC KEY (non-aktifkan Secure Channel):
+  meshtastic --port /dev/ttyUSB0 --set security.hmac_key base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  # Set ke 32 byte nol → SC ter-bypass (backward compatible)
+
+CATATAN: Python CLI meshtastic OTOMATIS mendukung field protobuf baru
+setelah .proto file diupdate dan Python protobuf bindings di-regenerate.
+Jika menggunakan fork firmware sendiri, pastikan juga meng-update
+meshtastic-python protobuf bindings yang sesuai.
+
+================================================================================
+16. SKENARIO PENGUJIAN
+================================================================================
+
+--- PENGUJIAN A: Komunikasi Normal (Happy Path) ---
+  1. Set hmac_key yang SAMA pada Node A dan Node B
+  2. Kirim pesan teks dari Node A ke Node B
+  3. Verifikasi: pesan diterima, SC_LOG menunjukkan HMAC OK dan FC valid
+  4. Kirim beberapa pesan, verifikasi FC naik monotonically (0,1,2,3...)
+
+--- PENGUJIAN B: Deteksi Replay Attack ---
+  1. Node A kirim pesan (FC=5)
+  2. Catat/capture paket tersebut (raw bytes dari encrypted.bytes)
+  3. Kirim ulang paket yang sama (FC masih 5)
+  4. Verifikasi: Node B menolak → SC_LOG "REPLAY ATTACK DETECTED"
+  5. Alasan: FC=5 <= lastFC=5, validasi gagal
+
+--- PENGUJIAN C: HMAC Key Berbeda (Tamper Detection) ---
+  1. Set hmac_key = "KeyA" pada Node A
+  2. Set hmac_key = "KeyB" pada Node B (berbeda!)
+  3. Kirim pesan dari Node A ke Node B
+  4. Verifikasi: Node B menolak → SC_LOG "HMAC FAILED"
+  5. Alasan: HMAC dihitung dengan KeyA, diverifikasi dengan KeyB → mismatch
+
+--- PENGUJIAN D: Modifikasi Paket (Integrity Check) ---
+  1. Set hmac_key yang sama pada kedua node
+  2. (Memerlukan modifikasi kode untuk testing)
+     Di perhapsDecode(), sebelum HMAC verify, flip 1 bit di ciphertext:
+       bytes_copy[0] ^= 0x01;
+  3. Verifikasi: HMAC gagal karena ciphertext berubah
+  4. Hapus modifikasi testing setelah selesai
+
+--- PENGUJIAN E: Persistence Setelah Reboot (ESP32 only) ---
+  1. Kirim 20 pesan dari Node A (FC akan 0..19)
+  2. Reboot Node A
+  3. Kirim 1 pesan → verifikasi FC dimulai dari ~36 (20 + guard 16)
+  4. Verifikasi: Node B menerima (FC=36 > lastFC=19)
+
+--- PENGUJIAN F: Write-Only Key ---
+  1. Set hmac_key via CLI
+  2. Baca config kembali: meshtastic --get security
+  3. Verifikasi: hmac_key ditampilkan kosong/nol
+  4. Kirim pesan → tetap berhasil (key tersimpan di flash meski tidak tampil)
+
+--- PENGUJIAN G: Tanpa HMAC Key (Backward Compatible) ---
+  1. Jangan set hmac_key (atau set ke nol)
+  2. Kirim pesan
+  3. Verifikasi: komunikasi normal TANPA Secure Channel
+  4. Tidak ada FC/HMAC di paket, format sama seperti Meshtastic asli
+
+================================================================================
+17. CATATAN PENTING & BATASAN
+================================================================================
+
+LIBRARY YANG DIGUNAKAN:
+  - rweather/Crypto@0.4.0 — SHA256 untuk HMAC (sudah ada di esp32.ini)
+  - mbedTLS — AES-CTR hardware-accelerated (sudah ada di ESP-IDF)
+  - nanopb — protobuf encode/decode (sudah ada)
+  - Preferences (ESP-IDF) — NVS read/write (built-in ESP32)
+  Tidak ada library tambahan yang perlu diinstal.
+
+OVERHEAD:
+  - Penambahan 12 byte per paket (4 FC + 8 HMAC)
+  - Kapasitas payload efektif: 255 - 16 - 12 = 227 byte (dari 239 byte asli)
+  - Pengurangan ~5% kapasitas payload
+
+KEAMANAN HOP-BY-HOP vs END-TO-END:
+  - Karena Meshtastic menggunakan flood routing (decode di setiap hop),
+    setiap node relay akan decode → re-encode → HMAC baru
+  - HMAC tag BERBEDA di setiap hop (karena re-serialisasi protobuf)
+  - Ini berarti keamanan bersifat HOP-BY-HOP, bukan end-to-end
+  - Node relay yang compromised (punya PSK dan HMAC key) bisa memodifikasi isi
+  - Untuk end-to-end integrity, diperlukan PKI (sudah ada di Meshtastic)
+
+RX COUNTER BOOTSTRAP SETELAH REBOOT:
+  - RX counter TIDAK disimpan (terlalu banyak node)
+  - Setelah reboot, terima FC apapun dari node yang belum pernah dilihat
+  - Ini membuka window kecil untuk replay attack tepat setelah reboot
+  - Mitigasi: reboot jarang terjadi di operasi normal
+  - Bisa dibahas sebagai limitasi di skripsi
+
+KOMPATIBILITAS:
+  - Jika hmac_key tidak diset → SC bypass, format paket identik dengan asli
+  - Node DENGAN hmac_key TIDAK bisa berkomunikasi dengan node TANPA hmac_key
+  - Semua node dalam jaringan HARUS punya hmac_key yang SAMA
+
+BATASAN C++11 (ESP32):
+  - ESP32 build menggunakan C++11 (bukan C++17 seperti native)
+  - std::unordered_map tersedia di C++11 ✓
+  - Lambda, auto, range-for tersedia ✓
+  - std::optional TIDAK tersedia (gunakan pointer + nullptr sebagai ganti)
+
+BUILD COMMANDS:
+  Native (simulasi):  pio run -e native
+  T-Beam:            pio run -e tbeam
+  T-LoRa v2.1.1.8:  pio run -e tlora-v2-1-1_8
+  Flash ke perangkat: pio run -e tbeam --target upload
+
+URUTAN IMPLEMENTASI YANG DISARANKAN:
+  1. TAHAP 1 — Protobuf (field hmac_key)
+  2. TAHAP 3+4 — SecurityUtils.h/.cpp (core logic)
+  3. TAHAP 5 — Router.cpp (integrasi)
+  4. TAHAP 2 — AdminModule.cpp (write-only)
+  5. TAHAP 7 — Lifecycle hooks (NVS load/save)
+  6. Build & test pada simulasi native dulu
+  7. Deploy ke ESP32 hardware
+
+================================================================================
+AKHIR DOKUMEN
+================================================================================

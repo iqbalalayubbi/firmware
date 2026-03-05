@@ -301,6 +301,9 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
             LOG_DEBUG("Send config: security");
             fromRadioScratch.config.which_payload_variant = meshtastic_Config_security_tag;
             fromRadioScratch.config.payload_variant.security = config.security;
+            // Write-only: zero out hmac_key before sending to client
+            memset(fromRadioScratch.config.payload_variant.security.hmac_key.bytes, 0, 32);
+            fromRadioScratch.config.payload_variant.security.hmac_key.size = 0;
             break;
         case meshtastic_Config_sessionkey_tag:
             LOG_DEBUG("Send config: sessionkey");

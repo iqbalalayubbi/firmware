@@ -1,5 +1,6 @@
 #include "PowerFSM.h"
 #include "PowerMon.h"
+#include "SecurityUtils.h"
 #include "configuration.h"
 #include "esp_task_wdt.h"
 #include "main.h"
@@ -142,6 +143,9 @@ void esp32Setup()
         preferences.putUInt("hwVendor", HW_VENDOR);
     preferences.end();
     LOG_DEBUG("Number of Device Reboots: %d", rebootCounter);
+
+    // Load Secure Channel frame counters from NVS
+    frameCounterMgr.loadFromNVS();
 #if !MESHTASTIC_EXCLUDE_BLUETOOTH
     String BLEOTA = BleOta::getOtaAppVersion();
     if (BLEOTA.isEmpty()) {

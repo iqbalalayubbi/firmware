@@ -697,7 +697,16 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c)
         break;
     case meshtastic_Config_security_tag:
         LOG_INFO("Set config: Security");
-        config.security = c.payload_variant.security;
+        {
+            // Save existing hmac_key before struct copy overwrites it
+            auto savedHmacKey = config.security.hmac_key;
+            config.security = c.payload_variant.security;
+            // Preserve existing hmac_key if incoming is blank (zero-filled or size==0)
+            if (c.payload_variant.security.hmac_key.size == 0 ||
+                memfll(c.payload_variant.security.hmac_key.bytes, 0, 32)) {
+                config.security.hmac_key = savedHmacKey;
+            }
+        }
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN) && !(MESHTASTIC_EXCLUDE_PKI)
         // We check for a potentially valid private key, and a blank public key, and regen the public key if needed.
         if (config.security.private_key.size == 32 && !memfll(config.security.private_key.bytes, 0, 32) &&
@@ -897,6 +906,9 @@ void AdminModule::handleGetConfig(const meshtastic_MeshPacket &req, const uint32
             LOG_INFO("Get config: Security");
             res.get_config_response.which_payload_variant = meshtastic_Config_security_tag;
             res.get_config_response.payload_variant.security = config.security;
+            // Write-only: zero out hmac_key before sending response
+            memset(res.get_config_response.payload_variant.security.hmac_key.bytes, 0, 32);
+            res.get_config_response.payload_variant.security.hmac_key.size = 0;
             break;
         case meshtastic_AdminMessage_ConfigType_SESSIONKEY_CONFIG:
             LOG_INFO("Get config: Sessionkey");
