@@ -439,8 +439,8 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                     computeHmacSha256(hmacKey, 32, hmacInputBuf, hmacInputLen, hmacComputed);
 
                     if (!constantTimeCompare(hmacComputed, hmacTagPtr, SECURE_HMAC_TAG_SIZE)) {
-                        SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d", p->id, p->from, chIndex);
-                        continue; // try next channel
+                        SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d — DROPPING PACKET", p->id, p->from, chIndex);
+                        return DecodeState::DECODE_FATAL; // Drop packet entirely, do not forward as encrypted
                     }
 
                     // Step 3: Validate Frame Counter
