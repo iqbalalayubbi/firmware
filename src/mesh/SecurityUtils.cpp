@@ -145,6 +145,7 @@ void FrameCounterManager::reset()
     memset(txCounters, 0, sizeof(txCounters));
     memset(lastSavedTx, 0, sizeof(lastSavedTx));
     rxCounters.clear();
+    rxUpdatesSinceLastSave = 0;
 }
 
 uint32_t FrameCounterManager::getAndIncrementTx(uint8_t channelIndex)
@@ -183,6 +184,7 @@ bool FrameCounterManager::validateAndUpdateRx(uint32_t nodeId, uint8_t channelIn
     uint32_t lastFC = it->second;
     if (fc > lastFC && fc <= lastFC + FRAME_COUNTER_WINDOW) {
         it->second = fc;
+        maybeSaveRxToNVS();
         return true;
     }
     SC_LOG("FC REJECTED: received=%u, last=%u, node=0x%x, ch=%d",
@@ -246,6 +248,9 @@ void FrameCounterManager::loadFromNVS()
     }
     preferences.end();
     SC_LOG("TX counters loaded from NVS (with guard +%d)", FC_NVS_GUARD_VALUE);
+
+    // Also restore RX counters to maintain anti-replay protection across reboots
+    loadRxFromNVS();
 }
 
 void FrameCounterManager::maybeSaveToNVS(uint8_t channelIndex)
@@ -257,9 +262,56 @@ void FrameCounterManager::maybeSaveToNVS(uint8_t channelIndex)
     }
 }
 
+void FrameCounterManager::saveRxToNVS()
+{
+    Preferences preferences;
+    preferences.begin("sc_rx", false); // namespace "sc_rx", read-write
+    uint32_t count = 0;
+    for (auto &entry : rxCounters) {
+        char kkey[8], vkey[8];
+        snprintf(kkey, sizeof(kkey), "k%u", count);
+        snprintf(vkey, sizeof(vkey), "v%u", count);
+        preferences.putULong64(kkey, entry.first);
+        preferences.putUInt(vkey, entry.second);
+        count++;
+    }
+    preferences.putUInt("n", count);
+    preferences.end();
+    rxUpdatesSinceLastSave = 0;
+    SC_LOG("RX counters saved to NVS (%u entries)", count);
+}
+
+void FrameCounterManager::loadRxFromNVS()
+{
+    Preferences preferences;
+    preferences.begin("sc_rx", true); // read-only
+    uint32_t count = preferences.getUInt("n", 0);
+    for (uint32_t i = 0; i < count; i++) {
+        char kkey[8], vkey[8];
+        snprintf(kkey, sizeof(kkey), "k%u", i);
+        snprintf(vkey, sizeof(vkey), "v%u", i);
+        uint64_t k = preferences.getULong64(kkey, 0);
+        uint32_t v = preferences.getUInt(vkey, 0);
+        if (k != 0) rxCounters[k] = v;
+    }
+    preferences.end();
+    SC_LOG("RX counters loaded from NVS (%u entries)", count);
+}
+
+void FrameCounterManager::maybeSaveRxToNVS()
+{
+    rxUpdatesSinceLastSave++;
+    if (rxUpdatesSinceLastSave >= FC_RX_NVS_SAVE_INTERVAL) {
+        saveRxToNVS();
+    }
+}
+
 #else
 // Non-ESP32 platforms: no-op implementations
 void FrameCounterManager::saveToNVS() {}
 void FrameCounterManager::loadFromNVS() {}
 void FrameCounterManager::maybeSaveToNVS(uint8_t) {}
+void FrameCounterManager::saveRxToNVS() {}
+void FrameCounterManager::loadRxFromNVS() {}
+void FrameCounterManager::maybeSaveRxToNVS() {}
 #endif

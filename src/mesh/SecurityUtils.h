@@ -12,9 +12,10 @@
 #define SECURE_FC_SIZE        4      // Frame counter: 4 bytes (uint32_t LE)
 #define SECURE_HMAC_TAG_SIZE  8      // Truncated HMAC-SHA256: 8 bytes
 #define SECURE_OVERHEAD       (SECURE_FC_SIZE + SECURE_HMAC_TAG_SIZE) // 12 bytes overhead
-#define FRAME_COUNTER_WINDOW  16384  // LoRaWAN standard window size
-#define FC_NVS_GUARD_VALUE    16     // Guard value added when loading from NVS
-#define FC_NVS_SAVE_INTERVAL  8      // Save to NVS every N packets sent
+#define FRAME_COUNTER_WINDOW    16384  // LoRaWAN standard window size
+#define FC_NVS_GUARD_VALUE      16     // Guard value added when loading TX counters from NVS
+#define FC_NVS_SAVE_INTERVAL    8      // Save TX counters to NVS every N packets sent
+#define FC_RX_NVS_SAVE_INTERVAL 4      // Save RX counters to NVS every N packets received
 
 // ============================================================
 // Custom Log Macro — bypasses Meshtastic log level filter
@@ -83,17 +84,22 @@ class FrameCounterManager
     bool isHmacKeyConfigured() const;
 
     // --- NVS Persistence (ESP32 only) ---
-    void saveToNVS();       // Save all TX counters to NVS flash
-    void loadFromNVS();     // Load TX counters from NVS + add guard value
-    void maybeSaveToNVS(uint8_t channelIndex); // Save if interval reached
+    void saveToNVS();                      // Save all TX counters to NVS flash
+    void loadFromNVS();                    // Load TX+RX counters from NVS on boot
+    void maybeSaveToNVS(uint8_t channelIndex); // Save TX if interval reached
+
+    void saveRxToNVS();                    // Save all RX counters to NVS flash
+    void loadRxFromNVS();                  // Load RX counters from NVS on boot
+    void maybeSaveRxToNVS();              // Save RX if interval reached
 
     // --- Reset ---
     void reset();
 
   private:
     uint32_t txCounters[MAX_NUM_CHANNELS];
-    uint32_t lastSavedTx[MAX_NUM_CHANNELS]; // Last value saved to NVS
+    uint32_t lastSavedTx[MAX_NUM_CHANNELS]; // Last TX value saved to NVS
     std::unordered_map<uint64_t, uint32_t> rxCounters;
+    uint32_t rxUpdatesSinceLastSave;        // Counter for RX NVS save interval
 
     static uint64_t makeRxKey(uint32_t nodeId, uint8_t channelIndex)
     {

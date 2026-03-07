@@ -439,13 +439,22 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                     computeHmacSha256(hmacKey, 32, hmacInputBuf, hmacInputLen, hmacComputed);
 
                     if (!constantTimeCompare(hmacComputed, hmacTagPtr, SECURE_HMAC_TAG_SIZE)) {
-                        SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d — DROPPING PACKET", p->id, p->from, chIndex);
+                        char hmacRxHex[SECURE_HMAC_TAG_SIZE * 3 + 1];
+                        char hmacCalcHex[SECURE_HMAC_TAG_SIZE * 3 + 1];
+                        formatBytesHex(hmacTagPtr, SECURE_HMAC_TAG_SIZE, hmacRxHex);
+                        formatBytesHex(hmacComputed, SECURE_HMAC_TAG_SIZE, hmacCalcHex);
+                        SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d FC=%u — DROPPING PACKET",
+                               p->id, p->from, chIndex, fc);
+                        SC_LOG("  received HMAC : [%s]", hmacRxHex);
+                        SC_LOG("  computed HMAC : [%s]", hmacCalcHex);
                         return DecodeState::DECODE_FATAL; // Drop packet entirely, do not forward as encrypted
                     }
 
                     // Step 3: Validate Frame Counter
                     if (!frameCounterMgr.validateAndUpdateRx(p->from, chIndex, fc)) {
-                        SC_LOG("REPLAY ATTACK DETECTED FC=%u from=0x%x ch=%d", fc, p->from, chIndex);
+                        int64_t lastFC = frameCounterMgr.getLastRxCounter(p->from, chIndex);
+                        SC_LOG("REPLAY ATTACK DETECTED: received FC=%u, last known FC=%lld, from=0x%x ch=%d",
+                               fc, lastFC, p->from, chIndex);
                         return DecodeState::DECODE_FAILURE;
                     }
 
@@ -464,7 +473,18 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                         p->decoded = decodedtmp;
                         p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
                         decrypted = true;
-                        SC_LOG("RX OK: FC=%u, HMAC OK, from=0x%x, ch=%d, pkt=0x%08x", fc, p->from, chIndex, p->id);
+                        char hmacHexRx[SECURE_HMAC_TAG_SIZE * 3 + 1];
+                        formatBytesHex(hmacTagPtr, SECURE_HMAC_TAG_SIZE, hmacHexRx);
+                        // Extract plaintext payload for test visibility
+                        char msgPreview[65] = "<non-text>";
+                        if (decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+                            decodedtmp.payload.size > 0) {
+                            size_t previewLen = min((size_t)decodedtmp.payload.size, (size_t)64);
+                            memcpy(msgPreview, decodedtmp.payload.bytes, previewLen);
+                            msgPreview[previewLen] = '\0';
+                        }
+                        SC_LOG("RX OK: FC=%u, HMAC=[%s], from=0x%x, ch=%d, pkt=0x%08x, msg=\"%s\"",
+                               fc, hmacHexRx, p->from, chIndex, p->id, msgPreview);
                         break;
                     }
                 }
@@ -664,7 +684,17 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
                 // Step 5: Maybe persist FC to NVS
                 frameCounterMgr.maybeSaveToNVS(chIndex);
 
-                SC_LOG("TX: FC=%u, len=%d, ch=%d, to=0x%x, pkt=0x%08x", fc, (int)secureLen, chIndex, p->to, p->id);
+                char hmacHexTx1[SECURE_HMAC_TAG_SIZE * 3 + 1];
+                formatBytesHex(hmacFull, SECURE_HMAC_TAG_SIZE, hmacHexTx1);
+                char txMsgPreview1[65] = "<non-text>";
+                if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+                    p->decoded.payload.size > 0) {
+                    size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
+                    memcpy(txMsgPreview1, p->decoded.payload.bytes, plen);
+                    txMsgPreview1[plen] = '\0';
+                }
+                SC_LOG("TX: FC=%u, HMAC=[%s], len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
+                       fc, hmacHexTx1, (int)secureLen, chIndex, p->to, p->id, txMsgPreview1);
             }
         }
 #else
@@ -715,7 +745,17 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
                 // Step 5: Maybe persist FC to NVS
                 frameCounterMgr.maybeSaveToNVS(chIndex);
 
-                SC_LOG("TX: FC=%u, len=%d, ch=%d, to=0x%x, pkt=0x%08x", fc, (int)secureLen, chIndex, p->to, p->id);
+                char hmacHexTx2[SECURE_HMAC_TAG_SIZE * 3 + 1];
+                formatBytesHex(hmacFull, SECURE_HMAC_TAG_SIZE, hmacHexTx2);
+                char txMsgPreview2[65] = "<non-text>";
+                if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+                    p->decoded.payload.size > 0) {
+                    size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
+                    memcpy(txMsgPreview2, p->decoded.payload.bytes, plen);
+                    txMsgPreview2[plen] = '\0';
+                }
+                SC_LOG("TX: FC=%u, HMAC=[%s], len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
+                       fc, hmacHexTx2, (int)secureLen, chIndex, p->to, p->id, txMsgPreview2);
             }
         }
 #endif
