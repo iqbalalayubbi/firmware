@@ -249,6 +249,10 @@ void FrameCounterManager::loadFromNVS()
     preferences.end();
     SC_LOG("TX counters loaded from NVS (with guard +%d)", FC_NVS_GUARD_VALUE);
 
+    // Immediately persist guarded values so that repeated crashes/restarts
+    // always advance the TX counter instead of reusing the same base value.
+    saveToNVS();
+
     // Also restore RX counters to maintain anti-replay protection across reboots
     loadRxFromNVS();
 }
@@ -306,6 +310,18 @@ void FrameCounterManager::maybeSaveRxToNVS()
     }
 }
 
+void FrameCounterManager::clearNVS()
+{
+    Preferences preferences;
+    preferences.begin("sc_fc", false);
+    preferences.clear();
+    preferences.end();
+    preferences.begin("sc_rx", false);
+    preferences.clear();
+    preferences.end();
+    SC_LOG("NVS frame counters cleared");
+}
+
 #else
 // Non-ESP32 platforms: no-op implementations
 void FrameCounterManager::saveToNVS() {}
@@ -314,4 +330,5 @@ void FrameCounterManager::maybeSaveToNVS(uint8_t) {}
 void FrameCounterManager::saveRxToNVS() {}
 void FrameCounterManager::loadRxFromNVS() {}
 void FrameCounterManager::maybeSaveRxToNVS() {}
+void FrameCounterManager::clearNVS() {}
 #endif

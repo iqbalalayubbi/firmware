@@ -450,6 +450,10 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                         return DecodeState::DECODE_FATAL; // Drop packet entirely, do not forward as encrypted
                     }
 
+                    // Save HMAC tag before the union is overwritten by p->decoded assignment
+                    uint8_t savedHmacTag[SECURE_HMAC_TAG_SIZE];
+                    memcpy(savedHmacTag, hmacTagPtr, SECURE_HMAC_TAG_SIZE);
+
                     // Step 3: Validate Frame Counter
                     if (!frameCounterMgr.validateAndUpdateRx(p->from, chIndex, fc)) {
                         int64_t lastFC = frameCounterMgr.getLastRxCounter(p->from, chIndex);
@@ -474,7 +478,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                         p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
                         decrypted = true;
                         char hmacHexRx[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                        formatBytesHex(hmacTagPtr, SECURE_HMAC_TAG_SIZE, hmacHexRx);
+                        formatBytesHex(savedHmacTag, SECURE_HMAC_TAG_SIZE, hmacHexRx);
                         // Extract plaintext payload for test visibility
                         char msgPreview[65] = "<non-text>";
                         if (decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&

@@ -14,6 +14,7 @@
 #include "WiFiOTA.h"
 #endif
 #include "Router.h"
+#include "SecurityUtils.h"
 #include "configuration.h"
 #include "main.h"
 #ifdef ARCH_NRF52
@@ -247,6 +248,14 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         disableBluetooth();
         LOG_INFO("Initiate node-db reset");
         nodeDB->resetNodes();
+        reboot(DEFAULT_REBOOT_SECONDS);
+        break;
+    }
+    case meshtastic_AdminMessage_reset_frame_counters_tag: {
+        LOG_INFO("Initiate Secure Channel frame counter reset");
+        frameCounterMgr.reset();
+        frameCounterMgr.clearNVS();
+        LOG_INFO("Frame counters reset to zero");
         reboot(DEFAULT_REBOOT_SECONDS);
         break;
     }

@@ -94,6 +94,7 @@ class FrameCounterManager
 
     // --- Reset ---
     void reset();
+    void clearNVS();                       // Erase all FC data from NVS flash
 
   private:
     uint32_t txCounters[MAX_NUM_CHANNELS];

@@ -231,6 +231,7 @@ void doDeepSleep(uint32_t msecToWake, bool skipPreflight = false, bool skipSaveN
 
     // Save Secure Channel frame counters before deep sleep
     frameCounterMgr.saveToNVS();
+    frameCounterMgr.saveRxToNVS();
 
 #ifdef PIN_POWER_EN
     digitalWrite(PIN_POWER_EN, LOW);

@@ -17,6 +17,7 @@ void powerCommandsCheck()
         LOG_INFO("Rebooting");
         // Save Secure Channel frame counters before reboot
         frameCounterMgr.saveToNVS();
+        frameCounterMgr.saveRxToNVS();
         notifyReboot.notifyObservers(NULL);
 #if defined(ARCH_ESP32)
         ESP.restart();
