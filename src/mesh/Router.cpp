@@ -392,105 +392,50 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
         for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
             // Try to use this hash/channel pair
             if (channels.decryptForHash(chIndex, p->channel)) {
-                const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
+                if (rawSize < SECURE_OVERHEAD) {
+                    SC_LOG("Packet too small for FC payload: rawSize=%d, need>=%d", (int)rawSize, SECURE_OVERHEAD);
+                    continue;
+                }
 
-                if (hmacKey == nullptr) {
-                    // === NO HMAC KEY: Normal Meshtastic decrypt (bypass Secure Channel) ===
-                    memcpy(bytes, p->encrypted.bytes, rawSize);
-                    crypto->decrypt(p->from, p->id, rawSize, bytes);
+                uint32_t fc;
+                const uint8_t *ciphertextPtr;
+                size_t ctLen;
+                if (!decodeSecurePayload(p->encrypted.bytes, rawSize, &fc, &ciphertextPtr, &ctLen)) {
+                    SC_LOG("Failed to parse FC payload pkt=0x%08x", p->id);
+                    continue;
+                }
 
-                    meshtastic_Data decodedtmp;
-                    memset(&decodedtmp, 0, sizeof(decodedtmp));
-                    if (!pb_decode_from_bytes(bytes, rawSize, &meshtastic_Data_msg, &decodedtmp)) {
-                        LOG_ERROR("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)!", p->id);
-                    } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
-                        LOG_ERROR("Invalid portnum (bad psk?)!");
-                    } else {
-                        p->decoded = decodedtmp;
-                        p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-                        decrypted = true;
-                        break;
-                    }
+                if (!frameCounterMgr.validateAndUpdateRx(p->from, chIndex, fc)) {
+                    int64_t lastFC = frameCounterMgr.getLastRxCounter(p->from, chIndex);
+                    SC_LOG("REPLAY ATTACK DETECTED: received FC=%u, last known FC=%lld, from=0x%x ch=%d",
+                           fc, lastFC, p->from, chIndex);
+                    return DecodeState::DECODE_FAILURE;
+                }
+
+                memcpy(bytes, ciphertextPtr, ctLen);
+                crypto->decrypt(p->from, p->id, ctLen, bytes);
+
+                meshtastic_Data decodedtmp;
+                memset(&decodedtmp, 0, sizeof(decodedtmp));
+                if (!pb_decode_from_bytes(bytes, ctLen, &meshtastic_Data_msg, &decodedtmp)) {
+                    LOG_ERROR("Invalid protobufs in FC packet id=0x%08x", p->id);
+                } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
+                    LOG_ERROR("Invalid portnum in FC packet!");
                 } else {
-                    // === HMAC KEY CONFIGURED: Full Secure Channel ===
+                    p->decoded = decodedtmp;
+                    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+                    decrypted = true;
 
-                    // Validate minimum size for SC payload
-                    if (rawSize < SECURE_OVERHEAD) {
-                        SC_LOG("Packet too small for SC: rawSize=%d, need>=%d", (int)rawSize, SECURE_OVERHEAD);
-                        continue;
+                    char msgPreview[65] = "<non-text>";
+                    if (decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+                        decodedtmp.payload.size > 0) {
+                        size_t previewLen = min((size_t)decodedtmp.payload.size, (size_t)64);
+                        memcpy(msgPreview, decodedtmp.payload.bytes, previewLen);
+                        msgPreview[previewLen] = '\0';
                     }
-
-                    // Step 1: Parse [FC:4][ciphertext:N][HMAC:8]
-                    uint32_t fc;
-                    const uint8_t *ciphertextPtr;
-                    size_t ctLen;
-                    const uint8_t *hmacTagPtr;
-                    if (!decodeSecurePayload(p->encrypted.bytes, rawSize, &fc, &ciphertextPtr, &ctLen, &hmacTagPtr)) {
-                        SC_LOG("Failed to parse SC payload pkt=0x%08x", p->id);
-                        continue;
-                    }
-
-                    // Step 2: Verify HMAC (Encrypt-then-MAC: verify before decrypt)
-                    uint8_t hmacInputBuf[16 + MAX_LORA_PAYLOAD_LEN];
-                    size_t hmacInputLen;
-                    buildHmacInput(p->id, p->from, p->to, ciphertextPtr, ctLen, fc,
-                                   hmacInputBuf, &hmacInputLen);
-                    uint8_t hmacComputed[32];
-                    computeHmacSha256(hmacKey, 32, hmacInputBuf, hmacInputLen, hmacComputed);
-
-                    if (!constantTimeCompare(hmacComputed, hmacTagPtr, SECURE_HMAC_TAG_SIZE)) {
-                        char hmacRxHex[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                        char hmacCalcHex[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                        formatBytesHex(hmacTagPtr, SECURE_HMAC_TAG_SIZE, hmacRxHex);
-                        formatBytesHex(hmacComputed, SECURE_HMAC_TAG_SIZE, hmacCalcHex);
-                        SC_LOG("HMAC FAILED pkt=0x%08x from=0x%x ch=%d FC=%u — DROPPING PACKET",
-                               p->id, p->from, chIndex, fc);
-                        SC_LOG("  received HMAC : [%s]", hmacRxHex);
-                        SC_LOG("  computed HMAC : [%s]", hmacCalcHex);
-                        return DecodeState::DECODE_FATAL; // Drop packet entirely, do not forward as encrypted
-                    }
-
-                    // Save HMAC tag before the union is overwritten by p->decoded assignment
-                    uint8_t savedHmacTag[SECURE_HMAC_TAG_SIZE];
-                    memcpy(savedHmacTag, hmacTagPtr, SECURE_HMAC_TAG_SIZE);
-
-                    // Step 3: Validate Frame Counter
-                    if (!frameCounterMgr.validateAndUpdateRx(p->from, chIndex, fc)) {
-                        int64_t lastFC = frameCounterMgr.getLastRxCounter(p->from, chIndex);
-                        SC_LOG("REPLAY ATTACK DETECTED: received FC=%u, last known FC=%lld, from=0x%x ch=%d",
-                               fc, lastFC, p->from, chIndex);
-                        return DecodeState::DECODE_FAILURE;
-                    }
-
-                    // Step 4: Decrypt AES-CTR (on ciphertext only, without FC/HMAC)
-                    memcpy(bytes, ciphertextPtr, ctLen);
-                    crypto->decrypt(p->from, p->id, ctLen, bytes);
-
-                    // Step 5: Decode protobuf
-                    meshtastic_Data decodedtmp;
-                    memset(&decodedtmp, 0, sizeof(decodedtmp));
-                    if (!pb_decode_from_bytes(bytes, ctLen, &meshtastic_Data_msg, &decodedtmp)) {
-                        LOG_ERROR("Invalid protobufs in SC packet id=0x%08x", p->id);
-                    } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
-                        LOG_ERROR("Invalid portnum in SC packet!");
-                    } else {
-                        p->decoded = decodedtmp;
-                        p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
-                        decrypted = true;
-                        char hmacHexRx[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                        formatBytesHex(savedHmacTag, SECURE_HMAC_TAG_SIZE, hmacHexRx);
-                        // Extract plaintext payload for test visibility
-                        char msgPreview[65] = "<non-text>";
-                        if (decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
-                            decodedtmp.payload.size > 0) {
-                            size_t previewLen = min((size_t)decodedtmp.payload.size, (size_t)64);
-                            memcpy(msgPreview, decodedtmp.payload.bytes, previewLen);
-                            msgPreview[previewLen] = '\0';
-                        }
-                        SC_LOG("RX OK: FC=%u, HMAC=[%s], from=0x%x, ch=%d, pkt=0x%08x, msg=\"%s\"",
-                               fc, hmacHexRx, p->from, chIndex, p->id, msgPreview);
-                        break;
-                    }
+                    SC_LOG("RX OK: FC=%u, from=0x%x, ch=%d, pkt=0x%08x, msg=\"%s\"",
+                           fc, p->from, chIndex, p->id, msgPreview);
+                    break;
                 }
             }
         }
@@ -655,51 +600,27 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
                 return meshtastic_Routing_Error_NO_CHANNEL;
             }
 
-            const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
-            if (hmacKey == nullptr) {
-                // === NO HMAC KEY: Normal encrypt (bypass Secure Channel) ===
-                crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
-                memcpy(p->encrypted.bytes, bytes, numbytes);
-            } else {
-                // === HMAC KEY CONFIGURED: Full Secure Channel ===
-                if (numbytes + MESHTASTIC_HEADER_LENGTH + SECURE_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
-                    return meshtastic_Routing_Error_TOO_LARGE;
+            if (numbytes + MESHTASTIC_HEADER_LENGTH + SECURE_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+                return meshtastic_Routing_Error_TOO_LARGE;
 
-                // Step 1: Encrypt with AES-CTR
-                crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
+            crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
 
-                // Step 2: Get Frame Counter
-                uint32_t fc = frameCounterMgr.getAndIncrementTx(chIndex);
+            uint32_t fc = frameCounterMgr.getAndIncrementTx(chIndex);
+            size_t secureLen;
+            encodeSecurePayload(fc, bytes, numbytes, p->encrypted.bytes, &secureLen);
+            numbytes = secureLen;
 
-                // Step 3: Compute HMAC-SHA256
-                uint8_t hmacInputBuf[16 + MAX_LORA_PAYLOAD_LEN];
-                size_t hmacInputLen;
-                buildHmacInput(p->id, getFrom(p), p->to, bytes, numbytes, fc,
-                               hmacInputBuf, &hmacInputLen);
-                uint8_t hmacFull[32];
-                computeHmacSha256(hmacKey, 32, hmacInputBuf, hmacInputLen, hmacFull);
+            frameCounterMgr.maybeSaveToNVS(chIndex);
 
-                // Step 4: Encode [FC:4][ciphertext:N][HMAC:8]
-                size_t secureLen;
-                encodeSecurePayload(fc, bytes, numbytes, hmacFull,
-                                    p->encrypted.bytes, &secureLen);
-                numbytes = secureLen;
-
-                // Step 5: Maybe persist FC to NVS
-                frameCounterMgr.maybeSaveToNVS(chIndex);
-
-                char hmacHexTx1[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                formatBytesHex(hmacFull, SECURE_HMAC_TAG_SIZE, hmacHexTx1);
-                char txMsgPreview1[65] = "<non-text>";
-                if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
-                    p->decoded.payload.size > 0) {
-                    size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
-                    memcpy(txMsgPreview1, p->decoded.payload.bytes, plen);
-                    txMsgPreview1[plen] = '\0';
-                }
-                SC_LOG("TX: FC=%u, HMAC=[%s], len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
-                       fc, hmacHexTx1, (int)secureLen, chIndex, p->to, p->id, txMsgPreview1);
+            char txMsgPreview1[65] = "<non-text>";
+            if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+                p->decoded.payload.size > 0) {
+                size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
+                memcpy(txMsgPreview1, p->decoded.payload.bytes, plen);
+                txMsgPreview1[plen] = '\0';
             }
+            SC_LOG("TX: FC=%u, len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
+                   fc, (int)secureLen, chIndex, p->to, p->id, txMsgPreview1);
         }
 #else
         if (p->pki_encrypted == true) {
@@ -715,53 +636,27 @@ meshtastic_Routing_Error perhapsEncode(meshtastic_MeshPacket *p)
             return meshtastic_Routing_Error_NO_CHANNEL;
         }
 
-        {
-            const uint8_t *hmacKey = frameCounterMgr.getHmacKey();
-            if (hmacKey == nullptr) {
-                // === NO HMAC KEY: Normal encrypt (bypass Secure Channel) ===
-                crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
-                memcpy(p->encrypted.bytes, bytes, numbytes);
-            } else {
-                // === HMAC KEY CONFIGURED: Full Secure Channel ===
-                if (numbytes + MESHTASTIC_HEADER_LENGTH + SECURE_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
-                    return meshtastic_Routing_Error_TOO_LARGE;
+        if (numbytes + MESHTASTIC_HEADER_LENGTH + SECURE_OVERHEAD > MAX_LORA_PAYLOAD_LEN)
+            return meshtastic_Routing_Error_TOO_LARGE;
 
-                // Step 1: Encrypt with AES-CTR
-                crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
+        crypto->encryptPacket(getFrom(p), p->id, numbytes, bytes);
 
-                // Step 2: Get Frame Counter
-                uint32_t fc = frameCounterMgr.getAndIncrementTx(chIndex);
+        uint32_t fc = frameCounterMgr.getAndIncrementTx(chIndex);
+        size_t secureLen;
+        encodeSecurePayload(fc, bytes, numbytes, p->encrypted.bytes, &secureLen);
+        numbytes = secureLen;
 
-                // Step 3: Compute HMAC-SHA256
-                uint8_t hmacInputBuf[16 + MAX_LORA_PAYLOAD_LEN];
-                size_t hmacInputLen;
-                buildHmacInput(p->id, getFrom(p), p->to, bytes, numbytes, fc,
-                               hmacInputBuf, &hmacInputLen);
-                uint8_t hmacFull[32];
-                computeHmacSha256(hmacKey, 32, hmacInputBuf, hmacInputLen, hmacFull);
+        frameCounterMgr.maybeSaveToNVS(chIndex);
 
-                // Step 4: Encode [FC:4][ciphertext:N][HMAC:8]
-                size_t secureLen;
-                encodeSecurePayload(fc, bytes, numbytes, hmacFull,
-                                    p->encrypted.bytes, &secureLen);
-                numbytes = secureLen;
-
-                // Step 5: Maybe persist FC to NVS
-                frameCounterMgr.maybeSaveToNVS(chIndex);
-
-                char hmacHexTx2[SECURE_HMAC_TAG_SIZE * 3 + 1];
-                formatBytesHex(hmacFull, SECURE_HMAC_TAG_SIZE, hmacHexTx2);
-                char txMsgPreview2[65] = "<non-text>";
-                if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
-                    p->decoded.payload.size > 0) {
-                    size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
-                    memcpy(txMsgPreview2, p->decoded.payload.bytes, plen);
-                    txMsgPreview2[plen] = '\0';
-                }
-                SC_LOG("TX: FC=%u, HMAC=[%s], len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
-                       fc, hmacHexTx2, (int)secureLen, chIndex, p->to, p->id, txMsgPreview2);
-            }
+        char txMsgPreview2[65] = "<non-text>";
+        if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP &&
+            p->decoded.payload.size > 0) {
+            size_t plen = min((size_t)p->decoded.payload.size, (size_t)64);
+            memcpy(txMsgPreview2, p->decoded.payload.bytes, plen);
+            txMsgPreview2[plen] = '\0';
         }
+        SC_LOG("TX: FC=%u, len=%d, ch=%d, to=0x%x, pkt=0x%08x, msg=\"%s\"",
+               fc, (int)secureLen, chIndex, p->to, p->id, txMsgPreview2);
 #endif
 
         // Copy back into the packet and set the variant type

@@ -1,7 +1,5 @@
 #include "SecurityUtils.h"
 #include "DebugConfiguration.h"
-#include "NodeDB.h"
-#include "configuration.h"
 #include <cstring>
 
 #ifdef ARCH_ESP32
@@ -14,108 +12,27 @@
 FrameCounterManager frameCounterMgr;
 
 // ============================================================
-// HMAC-SHA256 Implementation (RFC 2104)
-// ============================================================
-#define SHA256_BLOCK_SIZE  64
-#define SHA256_DIGEST_SIZE 32
-
-void computeHmacSha256(const uint8_t *key, size_t keyLen,
-                       const uint8_t *data, size_t dataLen,
-                       uint8_t *output)
-{
-    uint8_t keyBlock[SHA256_BLOCK_SIZE];
-    uint8_t iPad[SHA256_BLOCK_SIZE];
-    uint8_t oPad[SHA256_BLOCK_SIZE];
-    uint8_t innerDigest[SHA256_DIGEST_SIZE];
-    SHA256 sha;
-
-    if (keyLen > SHA256_BLOCK_SIZE) {
-        sha.reset();
-        sha.update(key, keyLen);
-        sha.finalize(keyBlock, SHA256_DIGEST_SIZE);
-        memset(keyBlock + SHA256_DIGEST_SIZE, 0, SHA256_BLOCK_SIZE - SHA256_DIGEST_SIZE);
-    } else {
-        memcpy(keyBlock, key, keyLen);
-        memset(keyBlock + keyLen, 0, SHA256_BLOCK_SIZE - keyLen);
-    }
-
-    for (int i = 0; i < SHA256_BLOCK_SIZE; i++) {
-        iPad[i] = keyBlock[i] ^ 0x36;
-        oPad[i] = keyBlock[i] ^ 0x5C;
-    }
-
-    sha.reset();
-    sha.update(iPad, SHA256_BLOCK_SIZE);
-    sha.update(data, dataLen);
-    sha.finalize(innerDigest, SHA256_DIGEST_SIZE);
-
-    sha.reset();
-    sha.update(oPad, SHA256_BLOCK_SIZE);
-    sha.update(innerDigest, SHA256_DIGEST_SIZE);
-    sha.finalize(output, SHA256_DIGEST_SIZE);
-
-    // Clear sensitive data from stack
-    memset(keyBlock, 0, sizeof(keyBlock));
-    memset(iPad, 0, sizeof(iPad));
-    memset(oPad, 0, sizeof(oPad));
-    memset(innerDigest, 0, sizeof(innerDigest));
-}
-
-// ============================================================
-// Constant-time comparison
-// ============================================================
-bool constantTimeCompare(const uint8_t *a, const uint8_t *b, size_t len)
-{
-    uint8_t result = 0;
-    for (size_t i = 0; i < len; i++) {
-        result |= a[i] ^ b[i];
-    }
-    return (result == 0);
-}
-
-// ============================================================
-// Build HMAC input: [id:4][from:4][to:4][ciphertext:N][fc:4]
-// ============================================================
-void buildHmacInput(uint32_t id, uint32_t from, uint32_t to,
-                    const uint8_t *ciphertext, size_t ctLen,
-                    uint32_t frameCounter,
-                    uint8_t *outputBuf, size_t *outputLen)
-{
-    size_t offset = 0;
-    memcpy(outputBuf + offset, &id, sizeof(uint32_t));    offset += 4;
-    memcpy(outputBuf + offset, &from, sizeof(uint32_t));  offset += 4;
-    memcpy(outputBuf + offset, &to, sizeof(uint32_t));    offset += 4;
-    memcpy(outputBuf + offset, ciphertext, ctLen);        offset += ctLen;
-    memcpy(outputBuf + offset, &frameCounter, sizeof(uint32_t)); offset += 4;
-    *outputLen = offset;
-}
-
-// ============================================================
-// Encode: [FC:4][ciphertext:N][HMAC:8]
+// Encode: [FC:4][ciphertext:N]
 // ============================================================
 void encodeSecurePayload(uint32_t fc, const uint8_t *ciphertext, size_t ctLen,
-                         const uint8_t *hmacTag,
                          uint8_t *outputBuf, size_t *outputLen)
 {
     size_t offset = 0;
-    memcpy(outputBuf + offset, &fc, sizeof(uint32_t));        offset += 4;
-    memcpy(outputBuf + offset, ciphertext, ctLen);            offset += ctLen;
-    memcpy(outputBuf + offset, hmacTag, SECURE_HMAC_TAG_SIZE); offset += SECURE_HMAC_TAG_SIZE;
+    memcpy(outputBuf + offset, &fc, sizeof(uint32_t)); offset += SECURE_FC_SIZE;
+    memcpy(outputBuf + offset, ciphertext, ctLen);     offset += ctLen;
     *outputLen = offset;
 }
 
 // ============================================================
-// Decode: [FC:4][ciphertext:N][HMAC:8]
+// Decode: [FC:4][ciphertext:N]
 // ============================================================
 bool decodeSecurePayload(const uint8_t *inputBuf, size_t inputLen,
-                         uint32_t *fc, const uint8_t **ciphertextPtr, size_t *ctLen,
-                         const uint8_t **hmacTagPtr)
+                         uint32_t *fc, const uint8_t **ciphertextPtr, size_t *ctLen)
 {
     if (inputLen < SECURE_OVERHEAD) return false;
     memcpy(fc, inputBuf, sizeof(uint32_t));
     *ciphertextPtr = inputBuf + SECURE_FC_SIZE;
     *ctLen = inputLen - SECURE_OVERHEAD;
-    *hmacTagPtr = inputBuf + inputLen - SECURE_HMAC_TAG_SIZE;
     return true;
 }
 
@@ -189,28 +106,6 @@ bool FrameCounterManager::validateAndUpdateRx(uint32_t nodeId, uint8_t channelIn
     }
     SC_LOG("FC REJECTED: received=%u, last=%u, node=0x%x, ch=%d",
            fc, lastFC, nodeId, channelIndex);
-    return false;
-}
-
-// ============================================================
-// HMAC Key Access — reads from config.security.hmac_key
-// ============================================================
-
-const uint8_t* FrameCounterManager::getHmacKey() const
-{
-    // config is a global variable (meshtastic_Config) defined in NodeDB
-    // config.security.hmac_key is the protobuf field added in TAHAP 1
-    if (!isHmacKeyConfigured()) return nullptr;
-    return config.security.hmac_key.bytes;
-}
-
-bool FrameCounterManager::isHmacKeyConfigured() const
-{
-    if (config.security.hmac_key.size == 0) return false;
-    // Check if all zeros
-    for (size_t i = 0; i < config.security.hmac_key.size; i++) {
-        if (config.security.hmac_key.bytes[i] != 0) return true;
-    }
     return false;
 }
 
