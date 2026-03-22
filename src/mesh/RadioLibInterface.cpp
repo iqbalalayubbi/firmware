@@ -1,4 +1,5 @@
 #include "RadioLibInterface.h"
+#include "BenchmarkStats.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "PowerMon.h"
@@ -178,6 +179,8 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return res;
     }
+
+    benchmark::onTxEnqueued(*p);
 
     // set (random) transmit delay to let others reconfigure their radio,
     // to avoid collisions and implement timing-based flooding
@@ -472,6 +475,8 @@ void RadioLibInterface::handleReceiveInterrupt()
             mp->encrypted.size = payloadLen;
 
             printPacket("Lora RX", mp);
+
+            benchmark::onRxLoraReceived(*mp);
 
             airTime->logAirtime(RX_LOG, xmitMsec);
 
