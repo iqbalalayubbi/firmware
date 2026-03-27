@@ -59,6 +59,7 @@ Allocator<meshtastic_ClientNotification> &clientNotificationPool = staticClientN
 Allocator<meshtastic_QueueStatus> &queueStatusPool = staticQueueStatusPool;
 
 #include "Router.h"
+#include "SecurityUtils.h"
 
 MeshService::MeshService()
     : toPhoneQueue(MAX_RX_TOPHONE), toPhoneQueueStatusQueue(MAX_RX_TOPHONE), toPhoneMqttProxyQueue(MAX_RX_TOPHONE),
@@ -180,12 +181,19 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
         return;
     }
 #endif
-    p.from = 0;                          // We don't let clients assign nodenums to their sent messages
+    // p.from = 0;                          // We don't let clients assign nodenums to their sent messages
     p.next_hop = NO_NEXT_HOP_PREFERENCE; // We don't let clients assign next_hop to their sent messages
     p.relay_node = NO_RELAY_NODE;        // We don't let clients assign relay_node to their sent messages
 
     if (p.id == 0)
         p.id = generatePacketId(); // If the phone didn't supply one, then pick one
+
+    // Research-sideband: if tx_after has sentinel, use lower 31 bits as one-shot FC override.
+    if ((p.tx_after & FC_OVERRIDE_SENTINEL) != 0U) {
+        uint32_t overrideFc = p.tx_after & ~FC_OVERRIDE_SENTINEL;
+        frameCounterMgr.setTxOverride(p.channel, overrideFc);
+        p.tx_after = 0;
+    }
 
     benchmark::onTxAcceptedFromClient(p);
 

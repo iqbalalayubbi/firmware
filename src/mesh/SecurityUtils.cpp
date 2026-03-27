@@ -61,6 +61,8 @@ void FrameCounterManager::reset()
 {
     memset(txCounters, 0, sizeof(txCounters));
     memset(lastSavedTx, 0, sizeof(lastSavedTx));
+    memset(txOverrideValue, 0, sizeof(txOverrideValue));
+    memset(txOverrideActive, 0, sizeof(txOverrideActive));
     rxCounters.clear();
     rxUpdatesSinceLastSave = 0;
 }
@@ -71,6 +73,15 @@ uint32_t FrameCounterManager::getAndIncrementTx(uint8_t channelIndex)
         LOG_ERROR("Invalid channel index %d", channelIndex);
         return 0;
     }
+
+    if (txOverrideActive[channelIndex]) {
+        uint32_t fc = txOverrideValue[channelIndex];
+        txOverrideActive[channelIndex] = false;
+        txOverrideValue[channelIndex] = 0;
+        SC_LOG("TX override FC=%u on ch=%d", fc, channelIndex);
+        return fc;
+    }
+
     return txCounters[channelIndex]++;
 }
 
@@ -78,6 +89,25 @@ uint32_t FrameCounterManager::getTxCounter(uint8_t channelIndex) const
 {
     if (channelIndex >= MAX_NUM_CHANNELS) return 0;
     return txCounters[channelIndex];
+}
+
+void FrameCounterManager::setTxOverride(uint8_t channelIndex, uint32_t overrideValue)
+{
+    if (channelIndex >= MAX_NUM_CHANNELS) {
+        LOG_ERROR("Invalid channel index %d", channelIndex);
+        return;
+    }
+    txOverrideValue[channelIndex] = overrideValue;
+    txOverrideActive[channelIndex] = true;
+    SC_LOG("Set TX override FC=%u on ch=%d", overrideValue, channelIndex);
+}
+
+void FrameCounterManager::clearTxOverride(uint8_t channelIndex)
+{
+    if (channelIndex >= MAX_NUM_CHANNELS)
+        return;
+    txOverrideValue[channelIndex] = 0;
+    txOverrideActive[channelIndex] = false;
 }
 
 int64_t FrameCounterManager::getLastRxCounter(uint32_t nodeId, uint8_t channelIndex) const

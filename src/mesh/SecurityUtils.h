@@ -14,6 +14,7 @@
 #define FC_NVS_GUARD_VALUE      16     // Guard value added when loading TX counters from NVS
 #define FC_NVS_SAVE_INTERVAL    8      // Save TX counters to NVS every N packets sent
 #define FC_RX_NVS_SAVE_INTERVAL 4      // Save RX counters to NVS every N packets received
+#define FC_OVERRIDE_SENTINEL     0x80000000UL // If set in tx_after, lower 31 bits carry FC override value
 
 // ============================================================
 // Custom Log Macro — bypasses Meshtastic log level filter
@@ -50,6 +51,8 @@ class FrameCounterManager
     // --- TX Counter ---
     uint32_t getAndIncrementTx(uint8_t channelIndex);
     uint32_t getTxCounter(uint8_t channelIndex) const;
+    void setTxOverride(uint8_t channelIndex, uint32_t overrideValue);
+    void clearTxOverride(uint8_t channelIndex);
 
     // --- RX Counter ---
     bool validateAndUpdateRx(uint32_t nodeId, uint8_t channelIndex, uint32_t fc);
@@ -71,6 +74,8 @@ class FrameCounterManager
   private:
     uint32_t txCounters[MAX_NUM_CHANNELS];
     uint32_t lastSavedTx[MAX_NUM_CHANNELS]; // Last TX value saved to NVS
+    uint32_t txOverrideValue[MAX_NUM_CHANNELS];
+    bool txOverrideActive[MAX_NUM_CHANNELS];
     std::unordered_map<uint64_t, uint32_t> rxCounters;
     uint32_t rxUpdatesSinceLastSave;        // Counter for RX NVS save interval
 
