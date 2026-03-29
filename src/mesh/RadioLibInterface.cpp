@@ -1,5 +1,6 @@
 #include "RadioLibInterface.h"
 #include "MeshTypes.h"
+#include "BenchmarkStats.h"
 #include "NodeDB.h"
 #include "PowerMon.h"
 #include "SPILock.h"
@@ -178,6 +179,8 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
         packetPool.release(p);
         return res;
     }
+
+    BenchmarkStats::onTxEnqueued(*p);
 
     // set (random) transmit delay to let others reconfigure their radio,
     // to avoid collisions and implement timing-based flooding
@@ -464,6 +467,8 @@ void RadioLibInterface::handleReceiveInterrupt()
             mp->relay_node = mp->hop_start == 0 ? NO_RELAY_NODE : radioBuffer.header.relay_node;
 
             addReceiveMetadata(mp);
+
+            BenchmarkStats::onRxLoraReceived(*mp);
 
             mp->which_payload_variant =
                 meshtastic_MeshPacket_encrypted_tag; // Mark that the payload is still encrypted at this point

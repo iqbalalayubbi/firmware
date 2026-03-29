@@ -7,6 +7,7 @@
 #include "../concurrency/Periodic.h"
 #include "BluetoothCommon.h" // needed for updateBatteryLevel, FIXME, eventually when we pull mesh out into a lib we shouldn't be whacking bluetooth from here
 #include "MeshService.h"
+#include "BenchmarkStats.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
 #include "RTC.h"
@@ -186,6 +187,8 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
     if (p.id == 0)
         p.id = generatePacketId(); // If the phone didn't supply one, then pick one
 
+    BenchmarkStats::onTxAcceptedFromClient(p);
+
     p.rx_time = getValidTime(RTCQualityFromNet); // Record the time the packet arrived from the phone
                                                  // (so we update our nodedb for the local node)
 
@@ -308,6 +311,8 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
             return;
         }
     }
+
+    BenchmarkStats::onRxQueuedToPhone(*p);
 
     if (toPhoneQueue.enqueue(p, 0) == false) {
         LOG_CRIT("Failed to queue a packet into toPhoneQueue!");
