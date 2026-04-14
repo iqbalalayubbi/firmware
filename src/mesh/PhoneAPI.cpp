@@ -653,10 +653,13 @@ bool PhoneAPI::handleToRadioPacket(meshtastic_MeshPacket &p)
     // For use with the simulator, we should not ignore duplicate packets from the phone
     if (SimRadio::instance == nullptr)
 #endif
+
+    #ifndef MESHTASTIC_RESEARCH_MODE
         if (p.id > 0 && wasSeenRecently(p.id)) {
             LOG_DEBUG("Ignore packet from phone, already seen recently");
             return false;
         }
+    #endif
 
     if (p.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP && lastPortNumToRadio[p.decoded.portnum] &&
         Throttle::isWithinTimespanMs(lastPortNumToRadio[p.decoded.portnum], THIRTY_SECONDS_MS)) {

@@ -8,6 +8,7 @@
 #define FLOOD_EXPIRE_TIME (5 * 1000L) // Don't allow too many packets to accumulate when fuzzing.
 #else
 #define FLOOD_EXPIRE_TIME (10 * 60 * 1000L)
+// #define FLOOD_EXPIRE_TIME (30 * 1000L)
 #endif
 
 #define NUM_RELAYERS                                                                                                             \

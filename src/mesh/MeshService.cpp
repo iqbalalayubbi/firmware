@@ -179,12 +179,17 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
         return;
     }
 #endif
-    p.from = 0;                          // We don't let clients assign nodenums to their sent messages
+    // Allow research builds to spoof sender/id values for controlled testing.
+#ifndef MESHTASTIC_RESEARCH_MODE
+    p.from = 0; // We don't let clients assign nodenums to their sent messages
+#endif
     p.next_hop = NO_NEXT_HOP_PREFERENCE; // We don't let clients assign next_hop to their sent messages
     p.relay_node = NO_RELAY_NODE;        // We don't let clients assign relay_node to their sent messages
 
+#ifndef MESHTASTIC_RESEARCH_MODE
     if (p.id == 0)
         p.id = generatePacketId(); // If the phone didn't supply one, then pick one
+#endif
 
     p.rx_time = getValidTime(RTCQualityFromNet); // Record the time the packet arrived from the phone
                                                  // (so we update our nodedb for the local node)

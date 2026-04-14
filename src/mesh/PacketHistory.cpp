@@ -18,6 +18,13 @@ PacketHistory::PacketHistory()
  */
 bool PacketHistory::wasSeenRecently(const meshtastic_MeshPacket *p, bool withUpdate, bool *wasFallback, bool *weWereNextHop)
 {
+#ifdef MESHTASTIC_RESEARCH_MODE
+    (void)p;
+    (void)withUpdate;
+    (void)wasFallback;
+    (void)weWereNextHop;
+    return false;
+#endif
     if (p->id == 0) {
         LOG_DEBUG("Ignore message with zero id");
         return false; // Not a floodable message ID, so we don't care
